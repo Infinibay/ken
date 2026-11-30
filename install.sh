@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [--project PATH] [--claude] [--codex] [--embed] [--embed-limit N] [--no-bootstrap-uv]
+Usage: ./install.sh [--project PATH] [--claude] [--codex] [--embed] [--embed-limit N] [--gpu|--no-gpu] [--no-bootstrap-uv]
 
 Installs the ken CLI from this checkout using uv:
 
@@ -15,6 +15,8 @@ Options:
   --codex             Pass `--codex` to `ken install` when --project is used.
   --embed             Pass `--embed` to `ken install` when --project is used.
   --embed-limit N     Pass `--embed-limit N` to `ken install` when --project is used.
+  --gpu               Force installing onnxruntime-gpu alongside ken.
+  --no-gpu            Disable automatic NVIDIA GPU detection (CPU-only).
   --no-bootstrap-uv   Fail if uv is not already installed.
   -h, --help          Show this help.
 EOF
@@ -24,6 +26,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 project_path=""
 install_flags=()
 bootstrap_uv=1
+gpu_mode="auto"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,6 +57,14 @@ while [[ $# -gt 0 ]]; do
       fi
       install_flags+=(--embed-limit "$2")
       shift 2
+      ;;
+    --gpu)
+      gpu_mode="on"
+      shift
+      ;;
+    --no-gpu)
+      gpu_mode="off"
+      shift
       ;;
     --no-bootstrap-uv)
       bootstrap_uv=0
@@ -88,8 +99,31 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
+uv_extra_args=()
+if [[ "$gpu_mode" == "on" ]]; then
+  uv_extra_args+=(--with onnxruntime-gpu --with nvidia-cudnn-cu12)
+elif [[ "$gpu_mode" == "auto" && "$(uname -s)" == "Linux" ]]; then
+  if [[ -e /dev/nvidia0 ]] || command -v nvidia-smi >/dev/null 2>&1; then
+    echo "NVIDIA GPU detected; enabling onnxruntime-gpu acceleration (use --no-gpu to disable)."
+    uv_extra_args+=(--with onnxruntime-gpu --with nvidia-cudnn-cu12)
+  fi
+fi
+
 echo "Installing ken from $repo_root..."
-uv tool install --editable "$repo_root" --force --reinstall --refresh
+uv tool install --editable "$repo_root" "${uv_extra_args[@]}" --force --reinstall --refresh
+
+# fastembed pulls the CPU `onnxruntime` package which shares the same `onnxruntime/`
+# import directory as `onnxruntime-gpu`. Re-extract `onnxruntime-gpu` last so CUDA/ROCm
+# providers are never clobbered by parallel wheel unpacking.
+if [[ ${#uv_extra_args[@]} -gt 0 ]]; then
+  ken_bin="$(command -v ken || echo "$HOME/.local/bin/ken")"
+  if [[ -x "$ken_bin" ]]; then
+    tool_python="$(head -n 1 "$ken_bin" | sed 's/^#!//')"
+    if [[ -x "$tool_python" ]]; then
+      uv pip install --python "$tool_python" --no-deps --reinstall onnxruntime-gpu >/dev/null
+    fi
+  fi
+fi
 
 if ! command -v ken >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"

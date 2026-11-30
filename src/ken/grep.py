@@ -17,12 +17,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ken._paths import resolve_project_path
+from ken.gitignore_filter import GitignoreMatcher
 from ken.indexer import _hash
 
 _MAX_FILE_BYTES = 1024 * 1024
 
 
-def _sync_fts(conn, project_root: Path) -> None:
+def _read_searchable(root: Path, path: str, matcher: GitignoreMatcher) -> bytes | None:
+    rel = Path(path)
+    if matcher.is_ignored_file(rel):
+        return None
+    try:
+        target = resolve_project_path(root, rel)
+        if not target.is_file():
+            return None
+        with target.open("rb") as stream:
+            data = stream.read(_MAX_FILE_BYTES + 1)
+    except (OSError, ValueError):
+        return None
+    return data if len(data) <= _MAX_FILE_BYTES and b"\0" not in data else None
+
+
+def _sync_fts(conn, project_root: Path, matcher: GitignoreMatcher) -> None:
     """Bring the FTS5 mirror in line with the live worktree (incremental)."""
     root = project_root.resolve()
     indexed = {r["path"] for r in conn.execute("SELECT path FROM ci_files")}
@@ -35,12 +52,11 @@ def _sync_fts(conn, project_root: Path) -> None:
             conn.execute("DELETE FROM fts_files WHERE path = ?", (gone,))
             conn.execute("DELETE FROM ci_fts_state WHERE path = ?", (gone,))
         for path in indexed:
-            full = root / path
-            try:
-                data = full.read_bytes()
-            except OSError:
-                continue
-            if len(data) > _MAX_FILE_BYTES:
+            data = _read_searchable(root, path, matcher)
+            if data is None:
+                if path in state:
+                    conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
+                    conn.execute("DELETE FROM ci_fts_state WHERE path = ?", (path,))
                 continue
             h = _hash(data)
             if state.get(path) == h:
@@ -63,13 +79,20 @@ def grep(
     language: str | None = None,
     limit: int = 20,
     project_root: Path | None = None,
+    path: str = ".",
 ) -> dict:
-    """Search the worktree for *query*, literal (default) or BM25-ranked."""
+    """Search live indexed text under a project-relative file or directory."""
     if project_root is None:
         return {"ok": False, "error": "project_root required"}
     if not query:
         return {"ok": False, "error": "empty query"}
 
+    root = project_root.resolve()
+    try:
+        scope = resolve_project_path(root, path).relative_to(root).as_posix()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "code": "invalid_path", "error": str(exc)}
+    matcher = GitignoreMatcher(root)
     lang_paths: set[str] | None = None
     if language:
         lang_paths = {
@@ -78,24 +101,25 @@ def grep(
         }
 
     if mode == "bm25":
-        _sync_fts(conn, project_root)
-        return _bm25(conn, query, lang_paths, limit)
-    return _literal(conn, query, lang_paths, limit, project_root)
+        _sync_fts(conn, root, matcher)
+        return _bm25(conn, query, lang_paths, limit, scope)
+    return _literal(conn, query, lang_paths, limit, root, scope, matcher)
 
 
-def _literal(conn, query, lang_paths, limit, project_root: Path) -> dict:
-    root = project_root.resolve()
+def _literal(conn, query, lang_paths, limit, root: Path, scope: str,
+             matcher: GitignoreMatcher) -> dict:
     paths = [r["path"] for r in conn.execute("SELECT path FROM ci_files ORDER BY path")]
     hits: list[dict] = []
     needle = query
     for path in paths:
         if lang_paths is not None and path not in lang_paths:
             continue
-        full = root / path
-        try:
-            text = full.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        if scope != "." and path != scope and not path.startswith(scope + "/"):
             continue
+        data = _read_searchable(root, path, matcher)
+        if data is None:
+            continue
+        text = data.decode("utf-8", errors="replace")
         if needle not in text:
             continue
         matches = []
@@ -111,7 +135,7 @@ def _literal(conn, query, lang_paths, limit, project_root: Path) -> dict:
     return {"ok": True, "mode": "literal", "query": query, "results": hits}
 
 
-def _bm25(conn, query, lang_paths, limit) -> dict:
+def _bm25(conn, query, lang_paths, limit, scope: str) -> dict:
     # Build a tolerant FTS query: OR the bare terms so partial matches rank.
     terms = [t for t in _safe_terms(query) if t]
     if not terms:
@@ -124,10 +148,11 @@ def _bm25(conn, query, lang_paths, limit) -> dict:
                    bm25(fts_files) AS score
             FROM fts_files
             WHERE fts_files MATCH ?
+              AND (? = '.' OR path = ? OR substr(path, 1, ?) = ?)
             ORDER BY score
             LIMIT ?
             """,
-            (match, max(1, int(limit)) * 3),
+            (match, scope, scope, len(scope) + 1, scope + "/", max(1, int(limit)) * 3),
         ).fetchall()
     except Exception as exc:  # pragma: no cover - malformed query
         return {"ok": False, "error": f"fts query failed: {exc}"}

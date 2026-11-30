@@ -34,6 +34,7 @@ def test_install_wires_project_and_explains_launcher_even_when_quiet(tmp_path, c
         False,
         False,
         True,
+        False,
     )
 
 

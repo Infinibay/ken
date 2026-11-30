@@ -97,3 +97,23 @@ def test_does_not_recurse_into_nested_functions(parse_python):
     out = parse_python(src)
     names = [s.name for s in out.symbols]
     assert names == ["outer"]
+
+
+def test_extracts_local_imports_inside_functions_without_emitting_nested_symbols(parse_python):
+    """Lazy imports inside function/method bodies must be captured for dependency graphs."""
+    src = '''class Model:
+    def __init__(self):
+        from .sub.layer import Layer
+        import json as _json
+
+        def helper():
+            from .util import helper_dep
+            return helper_dep
+'''
+    out = parse_python(src)
+    names = [s.qualname for s in out.symbols]
+    assert names == ["Model", "Model.__init__"]
+    modules = [imp.module for imp in out.imports]
+    assert ".sub.layer" in modules
+    assert "json" in modules
+    assert ".util" in modules

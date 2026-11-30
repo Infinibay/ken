@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from ken import _paths
+from ken.antigravity_template import unwire_antigravity
 from ken.codex_hooks_template import (
     remove_ken_codex_hooks,
     remove_ken_mcp_block,
@@ -75,6 +76,7 @@ def uninstall(project_path: Path, *, keep_db: bool) -> int:
     # Read ownership while .ken still exists; preserve complete edited bundles.
     try:
         unwire_deepseek(root)
+        unwire_antigravity(root)
         uninstall_skills(root).report(verbose=True)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

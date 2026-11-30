@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS ci_symbols (
     vec_slot    INTEGER                           -- row in .ken/vectors/ci_symbols.*.vec
 );
 CREATE INDEX IF NOT EXISTS idx_ci_symbols_file ON ci_symbols(file_id);
+CREATE INDEX IF NOT EXISTS idx_ci_symbols_file_order ON ci_symbols(file_id, line_start, id);
 CREATE INDEX IF NOT EXISTS idx_ci_symbols_name ON ci_symbols(name);
 CREATE INDEX IF NOT EXISTS idx_ci_symbols_kind ON ci_symbols(kind);
 
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS ci_passages (
     CHECK (line_start > 0 AND line_end >= line_start)
 );
 CREATE INDEX IF NOT EXISTS idx_ci_passages_file ON ci_passages(file_id);
+CREATE INDEX IF NOT EXISTS idx_ci_passages_file_order ON ci_passages(file_id, line_start, id);
 CREATE INDEX IF NOT EXISTS idx_ci_passages_symbol ON ci_passages(symbol_id);
 CREATE TABLE IF NOT EXISTS ci_passage_terms (
     passage_id INTEGER NOT NULL REFERENCES ci_passages(id) ON DELETE CASCADE,
@@ -141,7 +143,7 @@ CREATE TABLE IF NOT EXISTS ci_passage_terms (
     term TEXT NOT NULL,
     tf INTEGER NOT NULL CHECK (tf > 0),
     PRIMARY KEY(passage_id,field,term)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_ci_passage_terms_term ON ci_passage_terms(term,passage_id);
 CREATE TABLE IF NOT EXISTS ci_retrieval_embeddings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,19 +154,21 @@ CREATE TABLE IF NOT EXISTS ci_retrieval_embeddings (
     embedding BLOB NOT NULL,
     UNIQUE(view,model_revision,text_hash)
 );
+CREATE INDEX IF NOT EXISTS idx_ci_retrieval_embeddings_dim
+    ON ci_retrieval_embeddings(view,model_revision,dimension);
 CREATE TABLE IF NOT EXISTS ci_passage_vectors (
     passage_id INTEGER NOT NULL REFERENCES ci_passages(id) ON DELETE CASCADE,
     view TEXT NOT NULL,
     embedding_id INTEGER NOT NULL REFERENCES ci_retrieval_embeddings(id),
     PRIMARY KEY(passage_id,view)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_ci_passage_vectors_embedding ON ci_passage_vectors(embedding_id);
 CREATE TABLE IF NOT EXISTS ci_passage_lengths (
     passage_id INTEGER NOT NULL REFERENCES ci_passages(id) ON DELETE CASCADE,
     field TEXT NOT NULL,
     length INTEGER NOT NULL CHECK (length >= 0),
     PRIMARY KEY(passage_id,field)
-);
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS trg_retrieval_generation_insert
 AFTER INSERT ON ci_retrieval_files BEGIN
   INSERT INTO meta(key,value) VALUES ('retrieval_generation','1')
@@ -249,10 +253,12 @@ CREATE TABLE IF NOT EXISTS cr_findings (
     tags        TEXT NOT NULL DEFAULT '[]',   -- JSON array
     embedding   BLOB,
     created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    updated_at  INTEGER NOT NULL,
+    workspace   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cr_findings_topic ON cr_findings(topic);
 CREATE UNIQUE INDEX IF NOT EXISTS uniq_cr_findings_topic ON cr_findings(topic);
+CREATE INDEX IF NOT EXISTS idx_cr_findings_workspace ON cr_findings(workspace);
 
 -- ----------------------------------------------------------------------------
 -- Findings graph: a deterministic relationship graph over cr_findings.

@@ -56,6 +56,7 @@ class CallNameRequirement(OwnerRequirement):
 @dataclass(frozen=True)
 class OperationRequirement(OwnerRequirement):
     kinds: frozenset[str] = frozenset()
+    required_groups: tuple[frozenset[str], ...] = ()
 
 
 def call_name_requirement(owner: str, clause: SourceClause) -> OwnerRequirement | None:
@@ -271,11 +272,25 @@ class SourceCandidatePlanner:
                     ):
                         return requirement
                 if pattern.clauses:
-                    # Only the first clause is unconditionally entered. Later
-                    # clauses may follow a terminal gap or another scope.
-                    selection = operation_filter(pattern.clauses[0])
-                    if selection.kinds and not selection.semantic_calls:
-                        return OperationRequirement(role, (), kinds=selection.kinds)
+                    # Collect every unconditionally required top-level operation
+                    # group prior to any terminal exit gap or alternation.
+                    groups: list[frozenset[str]] = []
+                    for clause in pattern.clauses:
+                        if clause.kind == "either" or (
+                            clause.kind == "gap" and "exit" in clause.flags
+                        ):
+                            break
+                        selection = operation_filter(clause)
+                        if selection.kinds and not selection.semantic_calls:
+                            if selection.kinds not in groups:
+                                groups.append(selection.kinds)
+                    if groups:
+                        return OperationRequirement(
+                            role,
+                            (),
+                            kinds=groups[0],
+                            required_groups=tuple(groups),
+                        )
                 return None
             elif node.kind not in _PREFIX_OPERATORS:
                 return None
@@ -332,24 +347,38 @@ class SourceCandidatePlanner:
         return domain
 
     def operation_domain(self, requirement: OperationRequirement) -> OwnerDomain:
-        key = ("operation_kinds", *sorted(requirement.kinds))
+        groups = requirement.required_groups or (
+            (requirement.kinds,) if requirement.kinds else ()
+        )
+        key = ("operation_kinds", tuple(tuple(sorted(g)) for g in groups))
         cached = self._domains.get(key)
         if cached is not None:
             return cached
         native = getattr(self.index, "operation_owners", None)
-        if native is not None:
-            witnesses = set(native(requirement.kinds))
-        else:
+        witnesses: set[str] | None = None
+        for kinds in groups:
+            if native is not None:
+                group_witnesses = set(native(kinds))
+            else:
+                group_witnesses = set()
+                for number, operation in enumerate(self.index.ir.operations):
+                    if number % 256 == 0:
+                        self.check()
+                    if operation.kind in kinds:
+                        group_witnesses.add(operation.owner)
+            if "RETURN" in kinds:
+                # Expression-bodied callables may return a nested callable without
+                # an outer RETURN operation; BODY recognizes BODY_VALUE directly.
+                group_witnesses.update(f.subject for f in self.index.rows("BODY_VALUE"))
+            witnesses = (
+                group_witnesses
+                if witnesses is None
+                else witnesses & group_witnesses
+            )
+            if not witnesses:
+                break
+        if witnesses is None:
             witnesses = set()
-            for number, operation in enumerate(self.index.ir.operations):
-                if number % 256 == 0:
-                    self.check()
-                if operation.kind in requirement.kinds:
-                    witnesses.add(operation.owner)
-        if "RETURN" in requirement.kinds:
-            # Expression-bodied callables may return a nested callable without
-            # an outer RETURN operation; BODY recognizes BODY_VALUE directly.
-            witnesses.update(f.subject for f in self.index.rows("BODY_VALUE"))
         universe, covered, uncertain = self.call_coverage
         domain = OwnerDomain(
             uncertain | (universe & witnesses), covered, uncertain, {}, set()

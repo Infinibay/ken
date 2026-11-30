@@ -17,8 +17,9 @@ import re
 from collections import Counter
 from pathlib import Path
 
-# Identifier-aware tokenisation: split snake_case, camelCase, dotted names.
-_SPLIT = re.compile(r"[^A-Za-z0-9]+")
+# Identifier-aware tokenisation: split snake_case, camelCase, dotted names,
+# while preserving Unicode letters (e.g. accented Spanish/European words).
+_SPLIT = re.compile(r"[\W_]+", re.UNICODE)
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _STOP = {
     "the", "and", "for", "with", "from", "this", "that", "self", "return",

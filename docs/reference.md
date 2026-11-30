@@ -202,13 +202,13 @@ and the [skill rewrite and validation report](../docs/validation/skills-learning
 
 ### Eagerly build embeddings
 
-For better first-run semantic ranking, especially on projects where initial context quality matters, force the initial embedding pass:
+For better first-run semantic ranking and ready-to-use `ken_find` / `search-symbols` / `search-files` queries, force the initial embedding and retrieval preparation pass:
 
 ```sh
 ken install --embed .
 ```
 
-This is recommended when you can afford the extra install time. The cost scales with the repository, and the ceiling is lower than you would expect: the **Linux kernel 7.1-rc2** — 101 084 files walked, 65 907 parsed, 771 563 symbols extracted — indexes in **219 s on a Ryzen 9 8945HS laptop**. On very large projects, cap the eager pass while still structurally indexing the whole repo:
+`--embed` computes file/symbol ranker embeddings and runs `ken retrieval prepare` by default (pass `--no-retrieval-prepare` with `--embed` to skip retrieval preparation). The cost scales with the repository, and the ceiling is lower than you would expect: the **Linux kernel 7.1-rc2** — 101 084 files walked, 65 907 parsed, 771 563 symbols extracted — indexes in **219 s on a Ryzen 9 8945HS laptop**. On very large projects, cap the eager pass while still structurally indexing the whole repo:
 
 ```sh
 ken install --embed --embed-limit 5000 .

@@ -19,11 +19,13 @@ from ken.skills.ownership import MANIFEST, digest
     [
         ([], [".claude/skills"]),
         (["--codex"], [".agents/skills"]),
+        (["--antigravity"], [".agents/skills"]),
         (["--opencode"], [".opencode/skills"]),
         (["--deepseek"], [".dsh/skills"]),
         (["--codex", "--deepseek"], [".agents/skills"]),
+        (["--codex", "--antigravity"], [".agents/skills"]),
         (
-            ["--claude", "--codex", "--opencode", "--deepseek"],
+            ["--claude", "--codex", "--opencode", "--deepseek", "--antigravity"],
             [".claude/skills", ".agents/skills"],
         ),
     ],
@@ -33,8 +35,10 @@ def test_cli_installs_complete_bundles_and_uninstalls(
 ):
     assert main(["install", str(tmp_path), *flags]) == 0
     output = capsys.readouterr().out
-    if "--codex" in flags and "--deepseek" in flags:
+    if "--codex" in flags and "--deepseek" in flags and "--antigravity" not in flags:
         assert "[skills] Codex and DeepSeek share .agents/skills" in output
+    if "--codex" in flags and "--antigravity" in flags and "--deepseek" not in flags:
+        assert "[skills] Codex and Antigravity share .agents/skills" in output
     bundles = bundled_skills()
     assert len(bundles) == 8
     for destination in destinations:

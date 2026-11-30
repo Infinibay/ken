@@ -153,10 +153,18 @@ def _count(conn, table: str, where: str | None = None) -> int:
     return int(conn.execute(sql).fetchone()["n"])
 
 
-def _index_health(root: Path, db_p: Path) -> dict[str, int | list[str]]:
+def _index_health(root: Path, db_p: Path) -> dict[str, bool | int | list[str]]:
+    from ken.retrieval.embedding_store import IndexVersionError
+    from ken.retrieval.indexing import ProjectionIndexer
+
     conn = connect(db_p)
+    profile_reindex_required = False
     try:
         rows = conn.execute("SELECT path FROM ci_files ORDER BY path").fetchall()
+        try:
+            ProjectionIndexer.for_active(conn)
+        except IndexVersionError:
+            profile_reindex_required = True
     finally:
         conn.close()
 
@@ -165,7 +173,10 @@ def _index_health(root: Path, db_p: Path) -> dict[str, int | list[str]]:
         rel = row["path"]
         if not (root / rel).exists():
             stale.append(rel)
-    return {"stale_files": len(stale), "sample": stale[:5]}
+    report: dict[str, bool | int | list[str]] = {"stale_files": len(stale), "sample": stale[:5]}
+    if profile_reindex_required:
+        report["profile_reindex_required"] = True
+    return report
 
 
 def _daemon_health(root: Path) -> dict:
@@ -229,21 +240,27 @@ def _rank_signal_summary_from_dict(signals: dict[str, str]) -> str:
 
 def _recommendations(
     counts: StatusCounts,
-    index_health: dict[str, int | list[str]] | None = None,
+    index_health: dict[str, bool | int | list[str]] | None = None,
 ) -> list[str]:
     recs: list[str] = []
     embedded = counts.files_embedded + counts.symbols_embedded
     total = counts.files + counts.symbols
-    if counts.files == 0:
+    profile_reindex_required = index_health and index_health.get("profile_reindex_required")
+    if profile_reindex_required:
+        recs.append(
+            "retrieval profile needs rebuilding; from the project root run "
+            "`ken retrieval index --path . --prune`"
+        )
+    elif counts.files == 0:
         recs.append("run `ken install .` or re-run it to populate the code index")
     elif index_health and index_health.get("stale_files"):
         recs.append(
-            "indexed files are missing on disk; run `ken install .` "
-            "to resync after branch changes"
+            "indexed files are missing on disk; from the project root run "
+            "`ken retrieval index --path . --prune` to resync after branch changes"
         )
-    if counts.files and embedded == 0:
+    if counts.files and embedded == 0 and not profile_reindex_required:
         recs.append("run `ken rank \"your task\"` once to lazily build embeddings")
-    elif counts.files and embedded < total:
+    elif counts.files and embedded < total and not profile_reindex_required:
         recs.append(
             "embeddings are partial; use `ken install . --embed --embed-limit N` "
             "to warm more of the project when semantic recall matters"

@@ -66,6 +66,8 @@ def extract_passages(source: bytes, parsed: ParsedFile, *, path: str,
         identities[index] = EntityKey(path, s.kind, s.qualname, scope.owner, ordinals[group])
         ordinals[group] += 1
     identities[-1] = EntityKey(path, "module", None)
+    use_lexical = policy.count_tokens is lexical_token_count
+    line_tokens = [lexical_token_count(line) for line in lines] if use_lexical else None
     out: list[Passage] = []
     start = 1
     while start <= len(lines):
@@ -74,13 +76,23 @@ def extract_passages(source: bytes, parsed: ParsedFile, *, path: str,
         implementation_start = owner_scope.implementation_start_line if owner_scope else None
         statement_ends = {end for _, end in owner_scope.statements} if owner_scope else set()
         end = start
-        while end < len(lines) and assigned.get(end + 1, -1) == owner_index:
-            if end + 1 == implementation_start:
-                break
-            candidate = "\n".join(lines[start - 1:end + 1])
-            if policy.count_tokens(candidate) > policy.max_tokens:
-                break
-            end += 1
+        if line_tokens is not None:
+            running_tokens = line_tokens[start - 1]
+            while end < len(lines) and assigned.get(end + 1, -1) == owner_index:
+                if end + 1 == implementation_start:
+                    break
+                if running_tokens + line_tokens[end] > policy.max_tokens:
+                    break
+                running_tokens += line_tokens[end]
+                end += 1
+        else:
+            while end < len(lines) and assigned.get(end + 1, -1) == owner_index:
+                if end + 1 == implementation_start:
+                    break
+                candidate = "\n".join(lines[start - 1:end + 1])
+                if policy.count_tokens(candidate) > policy.max_tokens:
+                    break
+                end += 1
         if (end < len(lines) and assigned.get(end + 1, -1) == owner_index
                 and end + 1 != implementation_start):
             boundary = max((line for line in statement_ends if start <= line <= end), default=end)
@@ -95,7 +107,12 @@ def extract_passages(source: bytes, parsed: ParsedFile, *, path: str,
                       "documentation": (current_scope.documentation or "") if current_scope else (parsed.docstring or ""),
                       "body": body, "path": path}
             extent = Span(current_scope.symbol.line_start, current_scope.symbol.line_end) if current_scope else Span(1, len(lines))
-            split = "oversized_line" if policy.count_tokens(body) > policy.max_tokens else None
+            body_tokens = (
+                sum(line_tokens[start - 1:end])
+                if line_tokens is not None
+                else policy.count_tokens(body)
+            )
+            split = "oversized_line" if body_tokens > policy.max_tokens else None
             out.append(Passage(entity, Span(start, end), fields, digest, extent,
                                language, classify_role(path, entity.qualname,
                                    current_scope.annotations if current_scope else ()), split,

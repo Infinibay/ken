@@ -26,12 +26,8 @@ class OwnerDescription:
     passages: tuple[Passage, ...]
 
 
-def describe_owner(passages: Sequence[Passage]) -> OwnerDescription:
-    """Use every owned region once; never fill gaps with another owner's text.
-
-    The executable/comment split is a lexical projection for ranking. Canonical
-    source ranges and the evidence renderer continue to use the original bytes.
-    """
+def owner_text_fields(passages: Sequence[Passage]) -> dict[str, str]:
+    """Assemble an owner's canonical text fields without lexical ranking regexes."""
     if not passages:
         raise ValueError('owner description requires passages')
     first = passages[0]
@@ -48,9 +44,30 @@ def describe_owner(passages: Sequence[Passage]) -> OwnerDescription:
         offset = max(0, (passage.implementation_start_line or passage.span.start_line)
                      - passage.span.start_line)
         implementation.extend(passage.fields['body'].split('\n')[offset:])
+    fields['implementation'] = '\n'.join(implementation)
+    return fields
+
+
+def describe_owner(passages: Sequence[Passage]) -> OwnerDescription:
+    """Use every owned region once; never fill gaps with another owner's text.
+
+    The executable/comment split is a lexical projection for ranking. Canonical
+    source ranges and the evidence renderer continue to use the original bytes.
+    """
+    fields = owner_text_fields(passages)
+    first = passages[0]
+    unique = {p.span: p for p in passages}
+    ordered = sorted(unique.values(), key=lambda p: p.span.start_line)
+    implementation = fields['implementation'].split('\n') if fields['implementation'] else []
+    if not implementation and any(
+        max(0, (p.implementation_start_line or p.span.start_line) - p.span.start_line)
+        < len(p.fields['body'].split('\n'))
+        for p in ordered
+    ):
+        implementation = ['']
     comments = [line for line in implementation if _COMMENT.match(line)]
     executable = [line for line in implementation if line.strip() and not _COMMENT.match(line)]
-    fields.update(implementation='\n'.join(implementation), comments='\n'.join(comments),
+    fields.update(comments='\n'.join(comments),
                   executable='\n'.join(executable),
                   calls='\n'.join(_CALL.findall('\n'.join(executable))),
                   returns='\n'.join(line for line in executable if _RETURN.search(line)))

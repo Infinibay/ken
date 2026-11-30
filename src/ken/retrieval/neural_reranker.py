@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -101,6 +103,7 @@ class ONNXReranker:
             options = ort.SessionOptions()
             options.intra_op_num_threads = self._threads
             options.inter_op_num_threads = 1
+            options.add_session_config_entry('session.intra_op.allow_spinning', '0')
             session = ort.InferenceSession(str(assets.graph), sess_options=options,
                                            providers=['CPUExecutionProvider'])
             if session.get_providers() != ['CPUExecutionProvider']:
@@ -131,20 +134,41 @@ class ONNXReranker:
         special = self._tokenizer.num_special_tokens_to_add(True)
         if len(query) > 65536 or len(self._query_tokenizer.encode(query, add_special_tokens=False).ids) > self._max_tokens-special-1:
             raise ValueError('query is too long for reranking; shorten the search question')
-        for start in range(0, len(texts), self.batch_size):
-            batch = texts[start:start+self.batch_size]
-            before = time.perf_counter()
-            encoded = self._tokenizer.encode_batch([(query, text) for text in batch])
+        batches = [texts[start:start + self.batch_size] for start in range(0, len(texts), self.batch_size)]
+        before = time.perf_counter()
+        encoded_batches = [
+            self._tokenizer.encode_batch([(query, text) for text in batch])
+            for batch in batches
+        ]
+        feeds_list: list[tuple[int, dict[str, np.ndarray]]] = []
+        for batch, encoded in zip(batches, encoded_batches, strict=True):
             details['truncated_documents'] += sum(bool(e.overflowing) for e in encoded)
             details['pair_tokens'].extend(sum(e.attention_mask) for e in encoded)
-            feeds = {'input_ids': np.array([e.ids for e in encoded], np.int64),
-                     'attention_mask': np.array([e.attention_mask for e in encoded], np.int64)}
-            details['token_ms'] += (time.perf_counter()-before)*1000
-            before = time.perf_counter()
+            feeds_list.append((
+                len(batch),
+                {
+                    'input_ids': np.array([e.ids for e in encoded], np.int64),
+                    'attention_mask': np.array([e.attention_mask for e in encoded], np.int64),
+                },
+            ))
+        details['token_ms'] += (time.perf_counter() - before) * 1000
+
+        def _run_one(item: tuple[int, dict[str, np.ndarray]]) -> list[float]:
+            expected_len, feeds = item
             result = self._session.run([self._output], feeds)[0].reshape(-1)
-            details['inference_ms'] += (time.perf_counter()-before)*1000
-            if len(result) != len(batch) or not np.isfinite(result).all():
+            if len(result) != expected_len or not np.isfinite(result).all():
                 raise ValueError('reranker must return one finite score per document')
-            scores.extend(float(value) for value in result)
+            return [float(value) for value in result]
+
+        before = time.perf_counter()
+        workers = min(len(feeds_list), max(1, (os.cpu_count() or 1) // max(1, self._threads)))
+        if workers > 1 and len(feeds_list) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for batch_scores in pool.map(_run_one, feeds_list):
+                    scores.extend(batch_scores)
+        else:
+            for item in feeds_list:
+                scores.extend(_run_one(item))
+        details['inference_ms'] += (time.perf_counter() - before) * 1000
         details['pad_id'] = self._tokenizer.padding['pad_id']
         return scores, details

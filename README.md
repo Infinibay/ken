@@ -7,6 +7,10 @@ functions and classes, returns code your agent can inspect, and brings useful
 project knowledge into the next session. Works with Claude Code, Codex and other
 MCP clients.
 
+Ken is maintained in Python. The separate Rust implementation and its migration
+tooling have been retired; they remain available in Git history. Searching and
+analyzing Rust projects is still supported.
+
 **97.6% Hit@10 · 1,251 queries · 63 repositories · CPU only**
 
 *Measured on a pinned development snapshot; [methodology and reproducible results](docs/validation/semble-embedding-comparison-2026-10-17-v323/README.md).*
@@ -32,8 +36,8 @@ is `ken`.
 
 Ken detects supported assistant setups and installs local MCP configuration,
 skills and hooks where available. Restart your assistant after installation.
-Choose a host explicitly with `ken install --claude .` or `ken install --codex .`.
-OpenCode uses `ken install --opencode .`.
+Choose a host explicitly with `ken install --claude .`, `ken install --codex .`,
+`ken install --antigravity .`, or `ken install --opencode .`.
 
 Models download on first use; indexing and inference run on your machine. Prepare
 the search models and source index ahead of the first query with:
@@ -41,6 +45,21 @@ the search models and source index ahead of the first query with:
 ```sh
 ken retrieval prepare --path .
 ```
+
+Preparation reports progress on stderr and reuses vectors for unchanged source
+views. Full semantic search opens a prepared snapshot and reports when it
+needs updating. Exact symbol lookups are available after source indexing.
+
+After switching branches or upgrading a retrieval runtime, refresh the active
+profile and remove index entries for missing or ignored files:
+
+```sh
+ken retrieval index --path . --prune
+ken status .
+```
+
+Wait for any active indexing command to finish before running the refresh.
+Pruning updates the source index.
 
 ## Ask about behavior, get code
 

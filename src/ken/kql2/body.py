@@ -113,7 +113,7 @@ class BodyPattern:
     call_aliases: tuple[str,...] = ()
 
 
-@dataclass
+@dataclass(slots=True)
 class _State:
     group: str
     index: int
@@ -127,6 +127,7 @@ class _State:
     cursor: str | None = None
     values: Snapshot | None = None
     flow: Continuations = Continuations()
+    bindings_key: object = None
 
 
 def terminal_bindings(clause: Clause) -> tuple[str,...]:
@@ -842,6 +843,10 @@ class _BodyContext(NamedTuple):
     calls: dict[tuple[int | None, int | None], Entity]
     operation_spans: dict[tuple[int, int], Operation]
     foreign_call_ids: frozenset[str]
+    facts_cache: dict[tuple[str, ...], list]
+    succ_cache: dict[str, tuple[str, ...]]
+    part_cache: dict[str, tuple[Operation, ...]]
+    kind_cache: dict[tuple[str, frozenset[str]], tuple[Operation, ...]]
 
 
 class BodyEngine:
@@ -849,8 +854,14 @@ class BodyEngine:
                  check: Callable[[],None], regex: Callable[[str,Expr],bool],
                  evaluate: Callable[[Expr,dict[str,QueryValue]],QueryValue]):
         self.store,self.snapshot,self.semantic,self.check,self.regex = store,snapshot,semantic,check,regex
-        self.units: ArtifactCache[IR] = ArtifactCache(8_000_000)
-        self.contexts: ArtifactCache[_BodyContext] = ArtifactCache(8_000_000)
+        self.units: ArtifactCache[IR] = ArtifactCache(
+            8_000_000,
+            sizer=lambda ir: 512 + 1024 * len(ir.operations) + 1024 * len(ir.entities),
+        )
+        self.contexts: ArtifactCache[_BodyContext] = ArtifactCache(
+            8_000_000,
+            sizer=lambda ctx: 512 + 512 * len(ctx.operations) + 256 * len(ctx.local_nodes) + 256 * len(ctx.calls),
+        )
         self.evaluate = evaluate
         self.iteration_values: dict[str, tuple[Operation, str]] = {}
         # Loops whose walk hands over keys rather than values.
@@ -892,7 +903,7 @@ class BodyEngine:
                       for e in ir.entities.values() if e.kind == 'CALL'}
         foreign_call_ids = frozenset(o.id for o in operations.values()
                                      if o.kind != 'CALL' and (o.start, o.end) in call_spans)
-        return _BodyContext(ir, operations, children, local_nodes, calls, operation_spans, foreign_call_ids)
+        return _BodyContext(ir, operations, children, local_nodes, calls, operation_spans, foreign_call_ids, {}, {}, {}, {})
 
     def match(self, pattern: BodyPattern, bindings: dict[str,QueryValue], *, region: Operation | None = None, linear_arm: bool = False) -> Iterator[tuple[dict[str,QueryValue],bool]]:
         if not pattern.clauses:
@@ -932,9 +943,10 @@ class BodyEngine:
             yield {**bindings,**{r:Unknown('control_flow_incomplete') for r in pattern.outputs}},True
             return
         context_key = repr((owner.unit, owner.local_id,
-                            (region.id, region.start, region.end) if region is not None else None))
+                            (region.id, region.start, region.end) if region is not None else None,
+                            has_dispatch))
         context, _ = self.contexts.get_or_compute(context_key, lambda: self.match_context(owner, region, with_dispatch=has_dispatch))
-        ir, operations, children, local_nodes, calls, operation_spans, foreign_call_ids = context
+        ir, operations, children, local_nodes, calls, operation_spans, foreign_call_ids, facts, succ_cache, part_cache, kind_cache = context
         implied_return = None
         if self.semantic.facts('BODY_VALUE', owner.local_id):
             roots = [op for op in operations.values() if op.role == 'body'
@@ -978,24 +990,31 @@ class BodyEngine:
         # Which call produced each captured value, for provenance of arguments.
         producers: dict[str,str] = {}
         boolean_results = None
-        facts: dict[tuple[str,...],list] = {}
         def rows(relation: str, subject: str):
             key = (relation,subject)
-            if key not in facts:
-                facts[key] = self.semantic.facts(relation,subject)
-            return facts[key]
+            cached = facts.get(key)
+            if cached is None:
+                cached = self.semantic.facts(relation,subject)
+                facts[key] = cached
+            return cached
         def rows_to(relation: str, object: str):
             # Reverse lookup. ``DISCARDS_RESULT(statement, call)`` is published with the
             # statement as subject, and a call clause holds the call, not the statement.
             key = ('to',relation,object)
-            if key not in facts:
-                facts[key] = self.semantic.facts_to(relation,object)
-            return facts[key]
+            cached = facts.get(key)
+            if cached is None:
+                cached = self.semantic.facts_to(relation,object)
+                facts[key] = cached
+            return cached
         def successors(group: str) -> tuple[str,...]:
+            cached = succ_cache.get(group)
+            if cached is not None:
+                return cached
             # The in-memory graph already indexes relation/subject pairs. Most
             # syntax children are operands, with no control-flow successor.
             index = getattr(self.semantic,'index',None)
             if index is not None and not index.rows('CFG_NEXT',group):
+                succ_cache[group] = ()
                 return ()
             edges = rows('CFG_NEXT',group)
             candidate = operations.get(group)
@@ -1005,9 +1024,9 @@ class BodyEngine:
                 if constant is not None:
                     rejected = 'false' if constant else 'true'
                     edges = [f for f in edges if f.attrs.get('kind') != rejected]
-            return tuple(f.object for f in edges if region is None or f.object in operations)
-        part_cache: dict[str,tuple[Operation,...]] = {}
-        kind_cache: dict[tuple[str,frozenset[str]],tuple[Operation,...]] = {}
+            res = tuple(f.object for f in edges if region is None or f.object in operations)
+            succ_cache[group] = res
+            return res
         events = {fact.object: dict(fact.attrs) for fact in rows('CFG_DISPATCH', owner.local_id)} if has_dispatch else {}
         deferred_returns = {e['operation'] for e in events.values() if e.get('action') == 'return-eval'}
 
@@ -3000,7 +3019,8 @@ class BodyEngine:
             return True
 
         entries_roots = {entry.object for entry in entries}
-        pending = [_State(entries[0].object,0,bindings,values=path_values.initial if path_values is not None else None)]
+        initial_bkey = identity(tuple(sorted(bindings.items())))
+        pending = [_State(entries[0].object,0,bindings,values=path_values.initial if path_values is not None else None,bindings_key=initial_bkey)]
         visited: set[object] = set()
         while pending:
             state = pending.pop()
@@ -3013,7 +3033,8 @@ class BodyEngine:
             if index == len(pattern.clauses):
                 yield current,uncertain
                 continue
-            key = (group,index,identity(tuple(sorted(current.items()))),uncertain,state.last,state.adjacent,state.used,state.protected,state.forbidden_calls,state.cursor,state.values,state.flow)
+            bkey = state.bindings_key if state.bindings_key is not None else identity(tuple(sorted(current.items())))
+            key = (group,index,bkey,uncertain,state.last,state.adjacent,state.used,state.protected,state.forbidden_calls,state.cursor,state.values,state.flow)
             if key in visited:
                 continue
             visited.add(key)
@@ -3096,6 +3117,7 @@ class BodyEngine:
                 else:
                     used = state.used | {operation_id}
                     after = () if closing_yield else path_successors(group,state.values,state.flow)
+                    matched_bkey = bkey if matched is current else identity(tuple(sorted(matched.items())))
                     if item.kind in ('iterate','if'):
                         # The next source pattern follows the entire region,
                         # never an instruction still inside its body/arms.
@@ -3113,7 +3135,7 @@ class BodyEngine:
                                 exits.add(point)
                         after = tuple(exits)
                     else:
-                        pending.append(_State(group,index+1,matched,uncertain or unknown,used,group,cursor=operation_id,values=state.values,flow=state.flow))
+                        pending.append(_State(group,index+1,matched,uncertain or unknown,used,group,cursor=operation_id,values=state.values,flow=state.flow,bindings_key=matched_bkey))
                     pending.extend(_State(n,index+1,matched,uncertain or unknown,used,group,
-                        values=next_values,flow=next_flow) for n in after
+                        values=next_values,flow=next_flow,bindings_key=matched_bkey) for n in after
                         for next_values, next_flow in (((None,state.flow),) if item.kind in ('iterate','if') else advanced(group,state.values,state.flow,n)))

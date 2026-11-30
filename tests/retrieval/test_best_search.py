@@ -28,3 +28,21 @@ def test_empty_source_returns_no_matches_without_loading_assets(tmp_path):
         assert response.results==[]
     finally:
         conn.close()
+
+
+def test_semantic_query_does_not_build_an_unprepared_snapshot(tmp_path, monkeypatch):
+    from ken.retrieval import best_search
+    from ken.retrieval.public import find_best
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("query tried to prepare a source index or models")
+
+    monkeypatch.setattr(best_search, "default_resources", unexpected)
+    monkeypatch.setattr(best_search, "_projection", unexpected)
+    with indexed(tmp_path) as conn:
+        before = conn.total_changes
+        response = find_best(conn, tmp_path, "where can I restore an earlier session?")
+        assert response["code"] == "search_preparation_required"
+        assert "ken retrieval prepare" in response["next_action"]
+        assert conn.total_changes == before
+        assert not (tmp_path / ".ken/search-context").exists()

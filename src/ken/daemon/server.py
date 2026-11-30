@@ -351,7 +351,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._respond(200, {"ok": True})
             elif self.path == "/prompts":
                 content = str(payload.get("prompt", ""))
-                block = _handle_prompt(st, payload["session_id"], content)
+                turn_key = payload.get("turn_key")
+                block = _handle_prompt(
+                    st,
+                    payload["session_id"],
+                    content,
+                    turn_key=turn_key if isinstance(turn_key, str) else None,
+                )
                 from ken.checks.automation import scheduler
                 notice = scheduler(st).drain(payload["session_id"])
                 if notice and len(block) + len(notice) + 1 <= HOOK_CONTEXT_MAX_CHARS:
@@ -464,7 +470,13 @@ def _handle_session_start(st: DaemonState, agent_id: str) -> tuple[int, str]:
     return pk, block
 
 
-def _handle_prompt(st: DaemonState, agent_id: str, content: str) -> str:
+def _handle_prompt(
+    st: DaemonState,
+    agent_id: str,
+    content: str,
+    *,
+    turn_key: str | None = None,
+) -> str:
     """Record the prompt + run the ranker, return the formatted block.
 
     Embedding is computed inline inside ``record_context(embed=True)``;
@@ -478,8 +490,19 @@ def _handle_prompt(st: DaemonState, agent_id: str, content: str) -> str:
     from ken.ranker import rank
     from ken.ranker.output import render_block
 
+    if turn_key is not None:
+        with st.lock:
+            sess = st.sessions.get(agent_id)
+            if sess is not None and sess.get("last_prompt_turn_key") == turn_key:
+                return ""
+
     if not content.strip():
         st.record_context(agent_id, "user_prompt", content)
+        if turn_key is not None:
+            with st.lock:
+                sess = st.sessions.get(agent_id)
+                if sess is not None:
+                    sess["last_prompt_turn_key"] = turn_key
         return ""
     try:
         prompt_vec = get_embedder().embed_query(content)
@@ -491,6 +514,8 @@ def _handle_prompt(st: DaemonState, agent_id: str, content: str) -> str:
 
     with st.lock:
         sess = st.sessions.get(agent_id)
+        if sess is not None and turn_key is not None:
+            sess["last_prompt_turn_key"] = turn_key
         current_iter = sess["iter"] if sess else 0
 
     try:
@@ -918,6 +943,27 @@ def _record_dismiss(st: DaemonState, payload: dict[str, Any]) -> None:
         )
 
 
+def _normalize_workspace_target(project_root: Path, raw_target: str | None) -> str | None:
+    """Normalize a tool target to a workspace-relative POSIX path, or None if outside."""
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return None
+    from ken.ranker import is_ephemeral_scratch_path
+
+    raw = raw_target.strip()
+    if is_ephemeral_scratch_path(raw):
+        return None
+    root = project_root.expanduser().resolve()
+    try:
+        supplied = Path(raw).expanduser()
+        resolved = supplied.resolve() if supplied.is_absolute() else (root / supplied).resolve()
+        rel = resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    if rel == Path("."):
+        return None
+    return rel.as_posix()
+
+
 def _record_tool_pre(st: DaemonState, payload: dict[str, Any]) -> None:
     """Translate a Claude Code PreToolUse payload into a cr_interactions row.
 
@@ -930,7 +976,8 @@ def _record_tool_pre(st: DaemonState, payload: dict[str, Any]) -> None:
     agent_id = payload["session_id"]
     tool = str(payload.get("tool", payload.get("tool_name", "")))
     tool_input = payload.get("input") or payload.get("tool_input") or {}
-    event_type, target_path = _classify_tool(tool, tool_input)
+    event_type, raw_target = _classify_tool(tool, tool_input)
+    target_path = _normalize_workspace_target(st.project_root, raw_target)
     st.record_context(
         agent_id,
         kind="tool_call_pre",
@@ -959,12 +1006,13 @@ def _record_tool_post(st: DaemonState, payload: dict[str, Any]) -> None:
     )
     if not success:
         tool_input = payload.get("input") or payload.get("tool_input") or {}
-        target = _extract_target(tool_input)
+        target = _normalize_workspace_target(st.project_root, _extract_target(tool_input))
         if target:
             st.invalidate_last_interaction(agent_id, target)
     else:
         tool_input = payload.get("input") or payload.get("tool_input") or {}
-        event, target = _classify_tool(tool, tool_input)
+        event, raw_target = _classify_tool(tool, tool_input)
+        target = _normalize_workspace_target(st.project_root, raw_target)
         if event == "edit":
             from ken.checks.automation import edited_paths, scheduler
             try:
@@ -1003,9 +1051,9 @@ def _classify_tool(tool: str, tool_input: Any) -> tuple[str, str | None]:
     name = _canonical_tool_name(tool)
     if name in {"read", "glob", "grep"}:
         return "read", _extract_target(tool_input)
-    if name in {"edit", "write", "multiedit", "apply_patch"}:
+    if name in {"edit", "write", "multiedit", "apply_patch", "multi_replace_file_content"}:
         return "edit", _extract_target(tool_input)
-    if name in {"bash", "exec_command"}:
+    if name in {"bash", "exec_command", "run_command"}:
         target = _extract_target(tool_input)
         return ("read", target) if target else ("neutral", None)
 
@@ -1052,10 +1100,19 @@ def _extract_target(tool_input: Any) -> str | None:
         return _extract_path_from_text(tool_input)
     if not isinstance(tool_input, dict):
         return None
-    for key in ("file_path", "path"):
+    for key in (
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "SearchDirectory",
+        "DirectoryPath",
+    ):
         if key in tool_input and isinstance(tool_input[key], str):
             return tool_input[key]
-    for key in ("cmd", "command", "patch"):
+    for key in ("cmd", "command", "CommandLine", "patch"):
         if key in tool_input and isinstance(tool_input[key], str):
             target = _extract_path_from_text(tool_input[key])
             if target:

@@ -375,6 +375,49 @@ def test_profile_surfaces_distinctive_terms(project):
     assert "canvas" not in terms
 
 
+def test_profile_preserves_unicode_accented_words(project):
+    root, conn = project
+    _write_and_index(root, conn, {
+        "modelo.py": (
+            "class Modelo:\n"
+            "    'Construye submódulos con validación automática y configuración rápida.'\n"
+            "    pass\n"
+        ),
+        "otro.py": (
+            "def render():\n"
+            "    'draw pixel canvas'\n"
+            "    pass\n"
+        ),
+    })
+    res = profile(conn, "modelo.py")
+    assert res["ok"]
+    terms = {t["term"] for t in res["distinguishing_terms"]}
+    assert "submódulos" in terms or "automática" in terms
+    assert "subm" not in terms
+    assert "tica" not in terms
+    assert "autom" not in terms
+
+
+def test_blast_radius_traces_lazy_imports_inside_methods(project):
+    root, conn = project
+    _write_and_index(root, conn, {
+        "pkg/__init__.py": "",
+        "pkg/leaf.py": "class Leaf:\n    pass\n",
+        "pkg/model.py": (
+            "class Model:\n"
+            "    def __init__(self):\n"
+            "        from .leaf import Leaf\n"
+            "        self.leaf = Leaf()\n"
+        ),
+        "app.py": "from pkg.model import Model\n\nmodel = Model()\n",
+    })
+    res = blast_radius(conn, "pkg/leaf.py", project_root=root)
+    assert res["ok"]
+    impacted = {i["path"]: i for i in res["impacted"]}
+    assert "pkg/model.py" in impacted and impacted["pkg/model.py"]["hops"] == 1
+    assert "app.py" in impacted and impacted["app.py"]["hops"] == 2
+
+
 # --- clones -----------------------------------------------------------------
 
 

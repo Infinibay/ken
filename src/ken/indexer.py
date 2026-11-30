@@ -60,7 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger("ken.indexer")
 
-PARSER_VERSION = 10
+PARSER_VERSION = 11
 
 
 @dataclass
@@ -69,11 +69,62 @@ class IndexStats:
     parsed: int = 0
     unchanged: int = 0
     skipped_no_lang: int = 0
+    skipped_binary: int = 0
     skipped_too_large: int = 0
     skipped_io_error: int = 0
     symbols: int = 0
     imports: int = 0
     elapsed_s: float = 0.0
+
+
+# Safety margin (ns) before trusting mtime equality to skip reading/hashing
+# file bytes (prevents "racy-git" misses when a file is rewritten inside the
+# same coarse kernel filesystem timestamp tick).
+_MTIME_SAFETY_NS = 50_000_000
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    """Fast heuristic for non-text blobs: NUL byte in the leading 8 KiB."""
+    return b"\x00" in data[:8192]
+
+
+@dataclass(frozen=True)
+class _CachedFileState:
+    id: int
+    language: str | None
+    mtime: int
+    content_hash: bytes
+    parser_version: int
+    has_emb: bool
+    ext_ver: int | None
+    tok_ver: str | None
+    max_tok: int | None
+
+
+def _preload_file_states(conn: sqlite3.Connection) -> dict[str, _CachedFileState]:
+    """Load existing file index metadata in one bulk query instead of 2 queries/file."""
+    cur = conn.cursor()
+    cur.row_factory = None
+    rows = cur.execute(
+        "SELECT f.path, f.id, f.language, f.mtime, f.content_hash, f.parser_version, "
+        "       (f.embedding IS NOT NULL OR f.vec_slot IS NOT NULL), "
+        "       r.extractor_version, r.tokenizer_version, r.max_tokens "
+        "FROM ci_files f LEFT JOIN ci_retrieval_files r ON r.file_id = f.id"
+    ).fetchall()
+    return {
+        row[0]: _CachedFileState(
+            id=int(row[1]),
+            language=row[2],
+            mtime=int(row[3]),
+            content_hash=bytes(row[4]),
+            parser_version=int(row[5]),
+            has_emb=bool(row[6]),
+            ext_ver=int(row[7]) if row[7] is not None else None,
+            tok_ver=str(row[8]) if row[8] is not None else None,
+            max_tok=int(row[9]) if row[9] is not None else None,
+        )
+        for row in rows
+    }
 
 
 # How many files are read and parsed before their texts are embedded together.
@@ -153,6 +204,7 @@ class _Pending:
     language: str | None
     content_hash: bytes
     mtime_ns: int
+    size_bytes: int = 0
     stopwords: set[str] = field(default_factory=set)  # project-name tokens
     order: int = 0                        # position in the chunk, for progress
     parsed: object | None = None          # ParsedFile, for the parsed branch
@@ -169,6 +221,28 @@ class _Pending:
     source_sha256: str = ""
     retrieval_policy: "PassagePolicy | None" = None
     retrieval_projection: "PreparedProjection | None" = None
+
+
+@dataclass
+class _EmbedOnly:
+    """A structurally current file that only needs its ranker vectors populated.
+
+    When ``ken install . --embed`` runs on a project whose structural index and
+    retrieval passages are already up to date, we read the stored symbol and
+    intent texts straight from SQLite and write only the missing vectors — no
+    re-parsing, no passage re-extraction, and no retrieval projection rebuild.
+    """
+
+    file_id: int
+    rel: str
+    language: str | None
+    order: int
+    symbol_ids: list[int] = field(default_factory=list)
+    intent_ids: list[int] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
+    slots: list[tuple] = field(default_factory=list)
+    vecs: dict[tuple, "np.ndarray"] = field(default_factory=dict)
+    blobs: dict[tuple, bytes] = field(default_factory=dict)
 
 
 def index_files(
@@ -215,22 +289,43 @@ def index_files(
     )
     pool = _open_pool(_worker_count(len(todo)))
     stores = _open_stores(conn, project_root, embedder)
+    cached_states = _preload_file_states(conn) if todo else {}
+    now_ns = time.time_ns()
     try:
         for start in range(0, len(todo), _EMBED_CHUNK_FILES):
             chunk = todo[start : start + _EMBED_CHUNK_FILES]
             events: list[tuple[int, str, str]] = []
+            embed_only: list[_EmbedOnly] = []
             pending = _prepare_chunk(
                 conn, project_root, chunk, max_file_bytes, embedder, stats,
                 events, pool, stopwords, retrieval_policy,
+                embed_only=embed_only,
+                require_projection_vectors=projection is not None,
+                cached_states=cached_states,
+                now_ns=now_ns,
             )
-            _embed_pending(pending, embedder, stores)
+            _embed_pending(pending, embedder, stores, embed_only=embed_only)
             if projection is not None and pending:
                 prepared = projection.prepare([item.passages for item in pending])
                 for item, encoded in zip(pending, prepared, strict=True):
                     item.retrieval_projection = encoded
-                    if hashlib.sha256((project_root / item.rel).read_bytes()).hexdigest() != item.source_sha256:
+                    try:
+                        cur_st = (project_root / item.rel).stat()
+                        changed = (
+                            cur_st.st_mtime_ns != item.mtime_ns
+                            or cur_st.st_size != item.size_bytes
+                            or (
+                                cur_st.st_mtime_ns >= now_ns - _MTIME_SAFETY_NS
+                                and hashlib.sha256((project_root / item.rel).read_bytes()).hexdigest() != item.source_sha256
+                            )
+                        )
+                    except OSError:
+                        changed = True
+                    if changed:
                         from ken.retrieval.embedding_store import IndexVersionError
                         raise IndexVersionError("source changed while encoding; retry indexing")
+            if embed_only:
+                _write_embed_only(conn, embed_only, stats, events, stores)
             _write_pending(conn, pending, stats, events, stores)
             if stores is not None:
                 # Once per chunk rather than once per file: 128 files' worth of
@@ -251,7 +346,8 @@ def index_files(
             stores.close()
 
     stats.elapsed_s = time.monotonic() - t0
-    _resolve_internal_imports(conn, project_root)
+    if stats.parsed or stats.skipped_no_lang:
+        _resolve_internal_imports(conn, project_root)
     if needs_token_rebuild:
         rebuild_name_tokens(conn, project_root)
     else:
@@ -374,6 +470,11 @@ def _prepare_chunk(
     pool=None,
     stopwords: set[str] | None = None,
     retrieval_policy: "PassagePolicy | None" = None,
+    *,
+    embed_only: list[_EmbedOnly] | None = None,
+    require_projection_vectors: bool = False,
+    cached_states: Mapping[str, _CachedFileState] | None = None,
+    now_ns: int | None = None,
 ) -> list[_Pending]:
     """Read, hash and parse every file in *chunk*; collect the texts to embed.
 
@@ -393,7 +494,12 @@ def _prepare_chunk(
         embed_symbol_text,
     )
     from ken.parsers.types import ParsedFile
-    from ken.retrieval.passages import extract_passages
+    from ken.retrieval.passages import EXTRACTOR_VERSION, PassagePolicy, extract_passages
+
+    policy = retrieval_policy or PassagePolicy()
+    expected_policy = (EXTRACTOR_VERSION, policy.tokenizer_version, policy.max_tokens)
+    need_embedding = embedder is not None
+    safe_mtime_cutoff = (now_ns if now_ns is not None else time.time_ns()) - _MTIME_SAFETY_NS
 
     pending: list[_Pending] = []
     jobs: list[tuple[str, str, bytes]] = []
@@ -413,6 +519,19 @@ def _prepare_chunk(
             events.append((order, rel_posix, "skipped:too_large"))
             continue
 
+        cached = cached_states.get(rel_posix) if cached_states is not None else None
+        if (
+            cached is not None
+            and st.st_mtime_ns == cached.mtime
+            and st.st_mtime_ns < safe_mtime_cutoff
+            and cached.parser_version == PARSER_VERSION
+            and (cached.ext_ver, cached.tok_ver, cached.max_tok) == expected_policy
+            and (not need_embedding or cached.has_emb)
+        ):
+            stats.unchanged += 1
+            events.append((order, rel_posix, "unchanged"))
+            continue
+
         lang_match = detect_language(rel)
         if lang_match is None:
             try:
@@ -421,13 +540,26 @@ def _prepare_chunk(
                 stats.skipped_io_error += 1
                 events.append((order, rel_posix, "skipped:io_error"))
                 continue
+            if _is_binary_bytes(data):
+                stats.skipped_binary += 1
+                events.append((order, rel_posix, "skipped:binary"))
+                continue
             content_hash = _hash(data)
-            if _is_unchanged(
-                conn, rel_posix, content_hash, need_embedding=embedder is not None,
+            state, file_row = _file_index_state(
+                conn,
+                rel_posix,
+                content_hash,
+                need_embedding=need_embedding,
                 retrieval_policy=retrieval_policy,
-            ):
+                require_projection_vectors=require_projection_vectors,
+                cached=cached,
+            )
+            if state == "unchanged":
                 stats.unchanged += 1
                 events.append((order, rel_posix, "unchanged"))
+                continue
+            if state == "embed_only" and embed_only is not None and file_row is not None:
+                embed_only.append(_build_embed_only(conn, file_row, rel_posix, order))
                 continue
 
             intent_texts = _plain_text_intents(rel_posix, data)
@@ -436,6 +568,7 @@ def _prepare_chunk(
                 language=None,
                 content_hash=content_hash,
                 mtime_ns=st.st_mtime_ns,
+                size_bytes=st.st_size,
                 stopwords=stopwords or set(),
                 order=order,
                 intent_texts=intent_texts,
@@ -467,12 +600,26 @@ def _prepare_chunk(
 
         language, _parser_fn = detect_language(rel, source=data)
         content_hash = _hash(data)
-        if _is_unchanged(
-            conn, rel_posix, content_hash, need_embedding=embedder is not None,
+        state, file_row = _file_index_state(
+            conn,
+            rel_posix,
+            content_hash,
+            need_embedding=need_embedding,
             retrieval_policy=retrieval_policy,
-        ):
+            require_projection_vectors=require_projection_vectors,
+            cached=cached,
+        )
+        if state == "unchanged":
             stats.unchanged += 1
             events.append((order, rel_posix, "unchanged"))
+            continue
+        if (
+            state == "embed_only"
+            and embed_only is not None
+            and file_row is not None
+            and file_row["language"] == language
+        ):
+            embed_only.append(_build_embed_only(conn, file_row, rel_posix, order))
             continue
 
         # Queued rather than parsed: the whole chunk goes through the pool in
@@ -485,12 +632,15 @@ def _prepare_chunk(
                 language=language,
                 content_hash=content_hash,
                 mtime_ns=st.st_mtime_ns,
+                size_bytes=st.st_size,
                 stopwords=stopwords or set(),
                 order=order,
                 retrieval_policy=retrieval_policy,
             )
         )
 
+    if not awaiting:
+        return pending
     for item, parsed, job in zip(awaiting, _parse_all(jobs, pool), jobs):
         if parsed is None:
             stats.skipped_io_error += 1
@@ -532,7 +682,11 @@ def _prepare_chunk(
 
 
 def _embed_pending(
-    pending: list[_Pending], embedder: "Embedder | None", stores: "_Stores | None" = None
+    pending: list[_Pending],
+    embedder: "Embedder | None",
+    stores: "_Stores | None" = None,
+    *,
+    embed_only: list[_EmbedOnly] | None = None,
 ) -> None:
     """One embedder call for the whole chunk, then hand the vectors back out.
 
@@ -542,14 +696,15 @@ def _embed_pending(
     """
     if embedder is None:
         return
-    flat = [t for item in pending for t in item.texts]
+    items: list[_Pending | _EmbedOnly] = [*pending, *(embed_only or ())]
+    flat = [t for item in items for t in item.texts]
     if not flat:
         return
     from ken.embedder import vec_to_blob
 
     vecs = embedder.embed_passages(flat)
     pos = 0
-    for item in pending:
+    for item in items:
         for slot in item.slots:
             if stores is not None:
                 item.vecs[slot] = vecs[pos]
@@ -557,6 +712,222 @@ def _embed_pending(
                 item.blobs[slot] = vec_to_blob(vecs[pos])
             pos += 1
         item.texts = []
+
+
+def _write_embed_only(
+    conn: sqlite3.Connection,
+    items: list[_EmbedOnly],
+    stats: IndexStats,
+    events: list[tuple[int, str, str]],
+    stores: "_Stores | None" = None,
+) -> None:
+    """Persist freshly computed vectors for structurally unchanged files in one transaction."""
+    from ken.vectors import immediate
+
+    if not items:
+        return
+    with immediate(conn):
+        if stores is not None:
+            file_vecs = [item.vecs.get(("file",)) for item in items]
+            file_slots = _store_vectors(conn, stores, "ci_files", file_vecs)
+            conn.executemany(
+                "UPDATE ci_files SET embedding = NULL, vec_slot = ? WHERE id = ?",
+                [
+                    (slot, item.file_id)
+                    for item, slot in zip(items, file_slots, strict=True)
+                    if slot is not None
+                ],
+            )
+            sym_ids: list[int] = []
+            sym_vecs: list = []
+            intent_ids: list[int] = []
+            intent_vecs: list = []
+            for item in items:
+                for i, sym_id in enumerate(item.symbol_ids):
+                    sym_ids.append(sym_id)
+                    sym_vecs.append(item.vecs.get(("symbol", i)))
+                for i, intent_id in enumerate(item.intent_ids):
+                    intent_ids.append(intent_id)
+                    intent_vecs.append(item.vecs.get(("intent", i)))
+            if sym_ids:
+                sym_slots = _store_vectors(conn, stores, "ci_symbols", sym_vecs)
+                conn.executemany(
+                    "UPDATE ci_symbols SET embedding = NULL, vec_slot = ? WHERE id = ?",
+                    [
+                        (slot, sym_id)
+                        for sym_id, slot in zip(sym_ids, sym_slots, strict=True)
+                        if slot is not None
+                    ],
+                )
+            if intent_ids:
+                intent_slots = _store_vectors(
+                    conn, stores, "ci_intent_sources", intent_vecs
+                )
+                conn.executemany(
+                    "UPDATE ci_intent_sources SET embedding = NULL, vec_slot = ? WHERE id = ?",
+                    [
+                        (slot, intent_id)
+                        for intent_id, slot in zip(
+                            intent_ids, intent_slots, strict=True
+                        )
+                        if slot is not None
+                    ],
+                )
+        else:
+            conn.executemany(
+                "UPDATE ci_files SET embedding = ? WHERE id = ?",
+                [
+                    (item.blobs[("file",)], item.file_id)
+                    for item in items
+                    if ("file",) in item.blobs
+                ],
+            )
+            sym_rows = [
+                (item.blobs[("symbol", i)], sym_id)
+                for item in items
+                for i, sym_id in enumerate(item.symbol_ids)
+                if ("symbol", i) in item.blobs
+            ]
+            if sym_rows:
+                conn.executemany(
+                    "UPDATE ci_symbols SET embedding = ? WHERE id = ?", sym_rows
+                )
+            intent_rows = [
+                (item.blobs[("intent", i)], intent_id)
+                for item in items
+                for i, intent_id in enumerate(item.intent_ids)
+                if ("intent", i) in item.blobs
+            ]
+            if intent_rows:
+                conn.executemany(
+                    "UPDATE ci_intent_sources SET embedding = ? WHERE id = ?",
+                    intent_rows,
+                )
+
+    for item in items:
+        if item.language is None:
+            stats.skipped_no_lang += 1
+            events.append((item.order, item.rel, "indexed:noparse"))
+        else:
+            stats.parsed += 1
+            stats.symbols += len(item.symbol_ids)
+            events.append((item.order, item.rel, "indexed"))
+
+
+def _file_index_state(
+    conn: sqlite3.Connection,
+    rel: str,
+    content_hash: bytes,
+    *,
+    need_embedding: bool,
+    retrieval_policy: "PassagePolicy | None" = None,
+    require_projection_vectors: bool = False,
+    cached: _CachedFileState | None = None,
+) -> tuple[str, sqlite3.Row | Mapping[str, object] | None]:
+    """Classify *rel* as ``'unchanged'``, ``'embed_only'``, or ``'reindex'``."""
+    from ken.retrieval.passages import EXTRACTOR_VERSION, PassagePolicy
+
+    policy = retrieval_policy or PassagePolicy()
+    expected_policy = (EXTRACTOR_VERSION, policy.tokenizer_version, policy.max_tokens)
+
+    if cached is not None:
+        if cached.content_hash != content_hash or cached.parser_version != PARSER_VERSION:
+            return "reindex", None
+        if (cached.ext_ver, cached.tok_ver, cached.max_tok) != expected_policy:
+            return "reindex", None
+        if not need_embedding or cached.has_emb:
+            return "unchanged", None
+        file_id = cached.id
+        file_row: sqlite3.Row | Mapping[str, object] = {
+            "id": cached.id,
+            "language": cached.language,
+        }
+    else:
+        row = conn.execute(
+            "SELECT id, language, content_hash, parser_version, "
+            "       (embedding IS NOT NULL OR vec_slot IS NOT NULL) AS has_emb "
+            "FROM ci_files WHERE path = ?",
+            (rel,),
+        ).fetchone()
+        if not row:
+            return "reindex", None
+        if row["content_hash"] != content_hash or row["parser_version"] != PARSER_VERSION:
+            return "reindex", None
+        projection = conn.execute(
+            "SELECT extractor_version, tokenizer_version, max_tokens "
+            "FROM ci_retrieval_files WHERE file_id = ?",
+            (row["id"],),
+        ).fetchone()
+        if projection is None or tuple(projection) != expected_policy:
+            return "reindex", None
+        if not need_embedding or row["has_emb"]:
+            return "unchanged", None
+        file_id = int(row["id"])
+        file_row = row
+
+    if require_projection_vectors:
+        missing_proj = conn.execute(
+            "SELECT 1 FROM ci_passages p WHERE p.file_id = ? AND ("
+            "  SELECT COUNT(*) FROM ci_passage_vectors v WHERE v.passage_id = p.id"
+            ") < 2 LIMIT 1",
+            (file_id,),
+        ).fetchone()
+        if missing_proj is not None:
+            return "reindex", None
+    return "embed_only", file_row
+
+
+def _build_embed_only(
+    conn: sqlite3.Connection,
+    file_row: sqlite3.Row,
+    rel_posix: str,
+    order: int,
+) -> _EmbedOnly:
+    from ken.embedder import embed_file_text, embed_intent_text, embed_symbol_text
+
+    file_id = int(file_row["id"])
+    language = file_row["language"]
+    item = _EmbedOnly(file_id=file_id, rel=rel_posix, language=language, order=order)
+    stem = Path(rel_posix).stem
+
+    if language is None:
+        intents = conn.execute(
+            "SELECT id, source_kind, text FROM ci_intent_sources "
+            "WHERE file_id = ? ORDER BY id",
+            (file_id,),
+        ).fetchall()
+        intent_texts = [str(r["text"]) for r in intents]
+        item.texts.append(embed_file_text(None, stem, intent_texts[:1]))
+        item.slots.append(("file",))
+        for i, row in enumerate(intents):
+            item.intent_ids.append(int(row["id"]))
+            item.texts.append(embed_intent_text(str(row["source_kind"]), str(row["text"])))
+            item.slots.append(("intent", i))
+        return item
+
+    symbols = conn.execute(
+        "SELECT id, kind, name, docstring FROM ci_symbols "
+        "WHERE file_id = ? ORDER BY line_start, -line_end, id",
+        (file_id,),
+    ).fetchall()
+    for i, s in enumerate(symbols):
+        item.symbol_ids.append(int(s["id"]))
+        item.texts.append(embed_symbol_text(str(s["kind"]), str(s["name"]), s["docstring"]))
+        item.slots.append(("symbol", i))
+    top_names = [str(s["name"]) for s in symbols[:8]]
+    item.texts.append(embed_file_text(str(language), stem, top_names))
+    item.slots.append(("file",))
+
+    intents = conn.execute(
+        "SELECT id, source_kind, text FROM ci_intent_sources "
+        "WHERE file_id = ? ORDER BY id",
+        (file_id,),
+    ).fetchall()
+    for i, row in enumerate(intents):
+        item.intent_ids.append(int(row["id"]))
+        item.texts.append(embed_intent_text(str(row["source_kind"]), str(row["text"])))
+        item.slots.append(("intent", i))
+    return item
 
 
 def _write_pending(
@@ -877,6 +1248,26 @@ def delete_file(conn: sqlite3.Connection, rel: str) -> bool:
     with conn:
         cur = conn.execute("DELETE FROM ci_files WHERE path = ?", (rel,))
         return cur.rowcount > 0
+
+
+def prune_index_files(conn: sqlite3.Connection, root: Path) -> int:
+    """Remove index rows confirmed missing or excluded by current rules."""
+    from ken.gitignore_filter import GitignoreMatcher
+
+    matcher = GitignoreMatcher(root)
+    count = 0
+    for row in conn.execute("SELECT path FROM ci_files").fetchall():
+        path = row["path"]
+        if matcher.is_ignored_file(Path(path)):
+            count += delete_file(conn, path)
+            continue
+        try:
+            (root / path).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            count += delete_file(conn, path)
+        except OSError:
+            continue
+    return count
 
 
 def delete_path(conn: sqlite3.Connection, rel: str) -> int:

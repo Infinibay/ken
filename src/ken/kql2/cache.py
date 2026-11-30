@@ -16,22 +16,81 @@ from collections.abc import Mapping
 T = TypeVar('T')
 
 
+_PRIMITIVES = frozenset({str, int, float, bool, bytes, type(None)})
+_CONTAINERS = frozenset({tuple, list, set, frozenset})
+# Cache per class: (is_dataclass_instance_type, has_dict, slot_names).
+_LAYOUT_CACHE: dict[type, tuple[bool, bool, tuple[str, ...]]] = {}
+
+
+def _dataclass_layout(cls: type) -> tuple[bool, bool, tuple[str, ...]]:
+    layout = _LAYOUT_CACHE.get(cls)
+    if layout is not None:
+        return layout
+    dc_fields = getattr(cls, "__dataclass_fields__", None)
+    if dc_fields is None:
+        layout = (False, False, ())
+    else:
+        has_dict = any("__dict__" in base.__dict__ for base in cls.__mro__)
+        slots: list[str] = []
+        for base in cls.__mro__:
+            base_slots = base.__dict__.get("__slots__")
+            if not base_slots:
+                continue
+            if isinstance(base_slots, str):
+                if base_slots != "__dict__":
+                    slots.append(base_slots)
+            else:
+                slots.extend(name for name in base_slots if name != "__dict__")
+        if slots:
+            attr_names = tuple(dict.fromkeys(slots))
+        elif not has_dict:
+            attr_names = tuple(dc_fields)
+        else:
+            attr_names = ()
+        layout = (True, has_dict, attr_names)
+    _LAYOUT_CACHE[cls] = layout
+    return layout
+
+
 def retained_size(value: object) -> int:
     """Conservative object graph accounting, including slot-backed syntax nodes."""
     seen: set[int] = set()
     pending = [value]
     total = 0
+    getsizeof = sys.getsizeof
+    primitives = _PRIMITIVES
+    containers = _CONTAINERS
+    layout_cache = _LAYOUT_CACHE
     while pending:
         item = pending.pop()
         identity = id(item)
         if identity in seen:
             continue
         seen.add(identity)
-        total += sys.getsizeof(item)
-        if is_dataclass(item) and not isinstance(item, type):
-            if hasattr(item,'__dict__'):
-                pending.append(vars(item))
-            pending.extend(getattr(item, field.name) for field in fields(item))
+        total += getsizeof(item)
+        cls = type(item)
+        if cls in primitives:
+            continue
+        if cls is dict:
+            pending.extend(item.keys())
+            pending.extend(item.values())
+            continue
+        if cls in containers:
+            pending.extend(item)
+            continue
+        if cls is type or isinstance(item, type):
+            continue
+        layout = layout_cache.get(cls)
+        if layout is None:
+            layout = _dataclass_layout(cls)
+        is_dc, has_dict, slot_names = layout
+        if is_dc:
+            if has_dict:
+                pending.append(item.__dict__)
+            for name in slot_names:
+                val = getattr(item, name, None)
+                if val is not None:
+                    pending.append(val)
         elif isinstance(item, Mapping):
             pending.extend(item.keys())
             pending.extend(item.values())
@@ -41,11 +100,12 @@ def retained_size(value: object) -> int:
 
 
 class ArtifactCache(Generic[T]):
-    def __init__(self, max_bytes: int):
+    def __init__(self, max_bytes: int, sizer: Callable[[T], int] | None = None):
         self._lock = RLock()
         self._entries: OrderedDict[str, tuple[T, int]] = OrderedDict()
         self._running: dict[tuple[int, str], Future[T]] = {}
         self._epoch = 0
+        self._sizer = sizer or retained_size
         self.max_bytes = max(0, max_bytes)
         self.bytes = 0
         self.hits = self.misses = self.waits = self.evictions = 0
@@ -101,7 +161,7 @@ class ArtifactCache(Generic[T]):
         try:
             result = compute()
             # Count the key, object graph and a conservative LRU-entry overhead.
-            size = retained_size(result) + sys.getsizeof(key) + 256
+            size = self._sizer(result) + sys.getsizeof(key) + 256
             with self._lock:
                 if flight_key[0] == self._epoch and size <= self.max_bytes:
                     self._entries[key] = result, size

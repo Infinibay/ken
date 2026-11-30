@@ -58,13 +58,26 @@ def owner_passages(conn: sqlite3.Connection) -> Mapping[EntityKey, tuple[Passage
         return MappingProxyType(_owner_snapshot(conn, snapshot.generation))
 
 
+@lru_cache(maxsize=4)
+def _description_cache(conn: sqlite3.Connection, generation: int) -> dict[EntityKey, OwnerDescription]:
+    return {}
+
+
 def owner_descriptions(conn: sqlite3.Connection, candidates: list[Candidate]) -> dict[EntityKey, OwnerDescription]:
     """Describe selected owners completely within the caller's source generation."""
     with retrieval_snapshot(conn) as snapshot:
         owners = _owner_snapshot(conn, snapshot.generation)
         if any(c.entity not in owners or not c.passages for c in candidates):
             raise IndexVersionError('owner changed before ranking; retry retrieval')
-        result = {c.entity: describe_owner(owners[c.entity]) for c in candidates}
+        cache = _description_cache(conn, snapshot.generation)
+        result: dict[EntityKey, OwnerDescription] = {}
+        for c in candidates:
+            entity = c.entity
+            desc = cache.get(entity)
+            if desc is None:
+                desc = describe_owner(owners[entity])
+                cache[entity] = desc
+            result[entity] = desc
         if any(result[c.entity].source_hash != c.passages[0].source_hash for c in candidates):
             raise IndexVersionError('source changed before owner ranking; retry retrieval')
         return result

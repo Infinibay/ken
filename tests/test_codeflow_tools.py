@@ -212,3 +212,34 @@ def test_wiring_nestjs_route(project):
     routes = {w["trigger"]: w for w in res["wiring"]}
     assert "/users" in routes
     assert routes["/users"]["handler_qualname"] == "C.handle"
+
+
+def test_wiring_ignores_builtin_decorators_and_extracts_argparse_cli(project):
+    root, conn = project
+    _write_and_index(root, conn, {
+        "train.py": (
+            "import argparse, os\n\n"
+            "class Runner:\n"
+            "    @classmethod\n"
+            "    def make(cls):\n"
+            "        return cls()\n\n"
+            "@torch.no_grad()\n"
+            "def evaluate():\n"
+            "    return os.environ.get('LOCAL_RANK')\n\n"
+            "def parse_args():\n"
+            "    parser = argparse.ArgumentParser()\n"
+            "    parser.add_argument('--scale', default='small')\n"
+            "    return parser.parse_args()\n"
+        ),
+    })
+    res = wiring(conn, project_root=root)
+    assert res["ok"]
+    kinds_triggers = {(w["kind"], w["trigger"]) for w in res["wiring"]}
+    assert ("cli", "--scale") in kinds_triggers
+    assert ("env", "LOCAL_RANK") in kinds_triggers
+    assert ("decorator", "classmethod") not in kinds_triggers
+    assert ("decorator", "no_grad") not in kinds_triggers
+
+    cli_q = wiring(conn, query="cli scale parse_args", project_root=root)
+    assert cli_q["ok"] and cli_q["count"] == 1
+    assert cli_q["wiring"][0]["handler_qualname"] == "parse_args"

@@ -188,7 +188,7 @@ def test_prepare_command_keeps_active_vectors_complete_during_parser_upgrade(tmp
         conn.execute("UPDATE ci_files SET parser_version=0")
     conn.close()
     monkeypatch.setattr(_paths, "db_path", lambda root: tmp_path / "index.db")
-    def check_prepared(conn, root):
+    def check_prepared(conn, root, *, progress=None):
         passages = load_passage_map(conn)
         assert passages
         for view in ("identity", "behavior"):

@@ -461,6 +461,41 @@ def test_find_tests_ignores_structural_stems(tmp_path):
     assert out["tests"] == []
 
 
+def test_find_tests_surfaces_two_hop_tests_below_direct_imports(tmp_path):
+    root = _project(tmp_path)
+    (root / "src/sub").mkdir(parents=True, exist_ok=True)
+    (root / "tests").mkdir(parents=True, exist_ok=True)
+    (root / "src/sub/__init__.py").write_text("")
+    (root / "src/sub/leaf.py").write_text("class Leaf:\n    pass\n")
+    (root / "src/facade.py").write_text(
+        "class Facade:\n    def __init__(self):\n        from .sub.leaf import Leaf\n        self.leaf = Leaf()\n"
+    )
+    (root / "tests/test_smoke.py").write_text(
+        "from src.facade import Facade\n\ndef test_smoke():\n    assert Facade()\n"
+    )
+    (root / "tests/test_direct.py").write_text(
+        "from src.sub.leaf import Leaf\n\ndef test_direct():\n    assert Leaf()\n"
+    )
+    with connect(_paths.db_path(root)) as conn:
+        from ken.indexer import index_files
+        index_files(
+            conn,
+            root,
+            [
+                Path("src/sub/__init__.py"),
+                Path("src/sub/leaf.py"),
+                Path("src/facade.py"),
+                Path("tests/test_smoke.py"),
+                Path("tests/test_direct.py"),
+            ],
+        )
+        out = find_tests(conn, "src/sub/leaf.py", project_root=root)
+
+    paths = [t["path"] for t in out["tests"]]
+    assert paths == ["tests/test_direct.py", "tests/test_smoke.py"]
+    assert "src/facade.py" in out["tests"][1]["reason"]
+
+
 def test_module_graph_never_returns_edges_to_files_it_omitted(tmp_path):
     # The node cap stops the frontier mid-expansion; edges discovered past it
     # would otherwise point at files absent from `nodes`.

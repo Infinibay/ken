@@ -664,6 +664,7 @@ def _importers_for_file(conn: sqlite3.Connection, file_id: int) -> list[dict]:
 _TEST_CONVENTION = 3.0
 _TEST_NAME_TOKENS = 2.0
 _TEST_IMPORTS = 1.0
+_TEST_TRANSITIVE_IMPORTS = 0.5
 
 # Tokens carried by the test-file convention itself, never by the subject.
 _TEST_STOP_TOKENS = frozenset({"test", "tests", "spec", "specs", "it", "should"})
@@ -732,10 +733,41 @@ def _find_tests_for_row(conn: sqlite3.Connection, row: sqlite3.Row, *, limit: in
     scores: dict[str, float] = defaultdict(float)
     reasons: dict[str, list[str]] = defaultdict(list)
 
+    direct_tests: set[str] = set()
     for importer in _importers_for_file(conn, int(row["id"])):
-        if _looks_like_test(importer["path"]):
-            scores[importer["path"]] += _TEST_IMPORTS
-            reasons[importer["path"]].append("imports target")
+        imp_path = importer["path"]
+        if _looks_like_test(imp_path) and imp_path not in direct_tests:
+            direct_tests.add(imp_path)
+            scores[imp_path] += _TEST_IMPORTS
+            reasons[imp_path].append("imports target")
+
+    # Also surface tests that reach the target through a barrel re-export or
+    # facade module (2-hop import), weighted strictly below direct imports.
+    transitive_tests: set[str] = set()
+    for trans in conn.execute(
+        """
+        SELECT DISTINCT t.path AS test_path, mid.path AS via_path
+        FROM ci_imports i1
+        JOIN ci_files mid ON mid.id = i1.from_file_id
+        JOIN ci_imports i2 ON i2.to_file_id = mid.id
+        JOIN ci_files t ON t.id = i2.from_file_id
+        WHERE i1.to_file_id = ?
+        ORDER BY t.path, mid.path
+        """,
+        (int(row["id"]),),
+    ):
+        test_path = trans["test_path"]
+        via_path = trans["via_path"]
+        if (
+            test_path not in direct_tests
+            and test_path not in transitive_tests
+            and test_path != row["path"]
+            and not _looks_like_test(via_path)
+            and _looks_like_test(test_path)
+        ):
+            transitive_tests.add(test_path)
+            scores[test_path] += _TEST_TRANSITIVE_IMPORTS
+            reasons[test_path].append(f"imports {via_path} -> target")
 
     # Narrow in SQL first: a repo's test files are a small slice of the index,
     # and this runs once per changed file in `changed_context`.

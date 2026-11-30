@@ -1323,12 +1323,36 @@ FINDING_SCALE = 3.5
 
 
 def finding_scores(
-    conn: sqlite3.Connection, prompt_embedding: np.ndarray
+    conn: sqlite3.Connection,
+    prompt_embedding: np.ndarray,
+    *,
+    project_root: Path | None = None,
 ) -> list[FindingItem]:
     """Surface durable notes semantically close to the current prompt."""
-    rows = conn.execute(
-        "SELECT topic, content, tags, embedding FROM cr_findings WHERE embedding IS NOT NULL"
-    ).fetchall()
+    from ken.memory import _has_workspace_column, _row_matches_workspace, normalize_workspace
+
+    active_ws = normalize_workspace(project_root)
+    has_ws = _has_workspace_column(conn)
+    ws_col = ", workspace" if has_ws else ""
+    if active_ws is not None and has_ws:
+        rows = conn.execute(
+            f"SELECT id, topic, content, tags, embedding{ws_col} FROM cr_findings "
+            "WHERE embedding IS NOT NULL AND (workspace IS NULL OR workspace = '' OR workspace = ?)",
+            (active_ws,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT id, topic, content, tags, embedding{ws_col} FROM cr_findings "
+            "WHERE embedding IS NOT NULL"
+        ).fetchall()
+    if active_ws is not None:
+        rows = [
+            r
+            for r in rows
+            if _row_matches_workspace(
+                conn, int(r["id"]), r["workspace"] if has_ws else None, active_ws
+            )
+        ]
     if not rows:
         return []
     q = prompt_embedding.astype(np.float32, copy=False)

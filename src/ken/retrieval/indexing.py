@@ -77,12 +77,12 @@ class ProjectionIndexer:
         return PassagePolicy(self.profile.max_tokens, self.token_count, source_policy_key(self.profile)[1])
 
     def prepare(self, files: list[list[Passage]]) -> list[PreparedProjection]:
-        from ken.retrieval.representations import bounded_passage_text, encode_texts
+        from ken.retrieval.representations import bounded_passage_texts, encode_texts
         flat = [p for passages in files for p in passages]
         views = {}
         for view in ("identity", "behavior"):
             encoder = self.encoder(view)
-            texts = [bounded_passage_text(p, view, self.profile, encoder) for p in flat]
+            texts = bounded_passage_texts(flat, view, self.profile, encoder)
             by_text = encode_texts(self.conn, view, self.profile.vector_revision(view), texts, encoder)
             views[view] = (texts, [by_text[text] for text in texts])
         prepared, start = [], 0

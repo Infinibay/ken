@@ -11,6 +11,16 @@ if TYPE_CHECKING:
     from ken.kql2.source_execution import SourceView
 
 
+def _ir_size_estimate(ir) -> int:
+    return 512 + 1024 * len(ir.operations) + 1024 * len(ir.entities)
+
+
+def _body_context_size_estimate(ctx) -> int:
+    # The underlying IR is already accounted for in body_units; count the derived
+    # per-context maps, local nodes, and caches conservatively in O(1).
+    return 512 + 512 * len(ctx.operations) + 256 * len(ctx.local_nodes) + 256 * len(ctx.calls)
+
+
 class ExecutionResources:
     """Share indexes, never bindings, evidence, match caches or budget state.
 
@@ -32,13 +42,13 @@ class ExecutionResources:
     def body_units(self):
         from ken.kql2.cache import ArtifactCache
 
-        return ArtifactCache(8_000_000)
+        return ArtifactCache(8_000_000, sizer=_ir_size_estimate)
 
     @cached_property
     def body_contexts(self):
         from ken.kql2.cache import ArtifactCache
 
-        return ArtifactCache(8_000_000)
+        return ArtifactCache(8_000_000, sizer=_body_context_size_estimate)
 
     @cached_property
     def property_postings(self):

@@ -350,6 +350,59 @@ def login():
     ]
 
 
+def test_index_files_embed_only_fast_path_reuses_passages_and_matches_vectors(
+    project, monkeypatch
+):
+    root, conn = project
+    (root / "mod.py").write_text(
+        '"""Module role."""\n\ndef login():\n    """Auth helper."""\n    return 1\n',
+        encoding="utf-8",
+    )
+    (root / "README.md").write_text("# Guide\n\nHelpful overview.\n", encoding="utf-8")
+
+    # 1. Structural install (no embedder).
+    index_files(conn, root, [Path("mod.py"), Path("README.md")], embedder=None)
+    passages_before = [
+        row["id"]
+        for row in conn.execute("SELECT id FROM ci_passages ORDER BY id").fetchall()
+    ]
+    assert passages_before
+
+    # 2. Second pass with embedder must NOT re-parse or replace passages.
+    def fail_parse(*_args, **_kwargs):
+        raise AssertionError("embed-only fast path should not re-parse unchanged files")
+
+    monkeypatch.setattr("ken.indexer._parse_all", fail_parse)
+    emb = _FakeEmbedder()
+    stats = index_files(conn, root, [Path("mod.py"), Path("README.md")], embedder=emb)
+    assert stats.parsed == 1
+    assert stats.skipped_no_lang == 1
+    assert [
+        row["id"]
+        for row in conn.execute("SELECT id FROM ci_passages ORDER BY id").fetchall()
+    ] == passages_before
+
+    # All files, symbols, and intent sources now have valid vectors in VectorStore.
+    for table in ("ci_files", "ci_symbols", "ci_intent_sources"):
+        slots = [
+            row["vec_slot"]
+            for row in conn.execute(f"SELECT vec_slot FROM {table}").fetchall()
+        ]
+        assert slots and all(slot is not None for slot in slots)
+        store = VectorStore(root, table, dim=emb.dim)
+        try:
+            vecs = store.read([int(s) for s in slots])
+            for vec in vecs:
+                assert np.linalg.norm(vec) == pytest.approx(1.0, abs=1e-6)
+        finally:
+            store.close()
+
+    # 3. Third pass is completely unchanged.
+    stats3 = index_files(conn, root, [Path("mod.py"), Path("README.md")], embedder=emb)
+    assert stats3.unchanged == 2
+    assert stats3.parsed == 0
+
+
 def test_delete_file_cascades_to_symbols(project):
     root, conn = project
     src = root / "mod.py"

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import sqlite3
 import sys
 import types
@@ -88,10 +89,46 @@ _PROJECT_ROOT: Path | None = None
 mcp = MCPServer("ken")
 
 
-def run(start: Path) -> int:
+def _walk_up_project_root(start: Path) -> Path | None:
+    cur = start.expanduser().resolve()
+    for parent in [cur, *cur.parents]:
+        if _paths.meta_path(parent).is_file():
+            return parent
+    return None
+
+
+def resolve_mcp_root(start: Path | None = None) -> Path:
+    """Resolve the target project root for ``ken mcp``.
+
+    Precedence:
+      1. Explicit CLI *start* path (walks up ignoring stray env overrides)
+      2. ``KEN_PROJECT_ROOT`` environment variable
+      3. ``PLUGIN_ROOT`` (injected by Antigravity for plugin MCP servers)
+      4. Current working directory
+    """
+    if start is not None:
+        resolved = start.expanduser().resolve()
+        return _walk_up_project_root(resolved) or resolved
+
+    forced = os.environ.get("KEN_PROJECT_ROOT")
+    if forced:
+        forced_path = Path(forced).expanduser().resolve()
+        return _walk_up_project_root(forced_path) or forced_path
+
+    plugin_root = os.environ.get("PLUGIN_ROOT")
+    if plugin_root:
+        found = _walk_up_project_root(Path(plugin_root))
+        if found is not None:
+            return found
+
+    cwd = Path.cwd().resolve()
+    return _walk_up_project_root(cwd) or cwd
+
+
+def run(start: Path | None = None) -> int:
     """Resolve the project root, then hand control to the MCP stdio loop."""
     global _PROJECT_ROOT
-    root = _paths.find_project_root(start.resolve()) or start.resolve()
+    root = resolve_mcp_root(start)
     if not _paths.meta_path(root).is_file():
         print(f"ken mcp: no .ken project at {root}", file=sys.stderr)
         return 1
@@ -541,20 +578,29 @@ def _impl_ken_forget(topic: str) -> dict:
         return forget(conn, topic)
 
 
-def _impl_ken_findings(limit: int = 20, tag: str | None = None) -> list[dict]:
-    """List recent saved findings, optionally filtering by exact tag."""
+def _impl_ken_findings(
+    limit: int = 20,
+    tag: str | None = None,
+    workspace: Path | str | None = None,
+) -> list[dict]:
+    """List recent saved findings, optionally filtering by exact tag and workspace."""
     with _conn() as conn:
-        return list_findings(conn, limit=limit, tag=tag)
+        return list_findings(conn, limit=limit, tag=tag, workspace=workspace)
 
 
-def _impl_ken_recall(query: str, limit: int = 5, min_score: float = 0.25) -> list[dict]:
+def _impl_ken_recall(
+    query: str,
+    limit: int = 5,
+    min_score: float = 0.25,
+    workspace: Path | str | None = None,
+) -> list[dict]:
     """Search previously-saved findings by semantic similarity to *query*.
 
     Results below *min_score* are omitted. Set ``min_score=0`` to inspect
     nearest neighbors even when they are likely noise.
     """
     with _conn() as conn:
-        return recall(conn, query, limit=limit, min_score=min_score)
+        return recall(conn, query, limit=limit, min_score=min_score, workspace=workspace)
 
 
 def _impl_ken_related_findings(
@@ -730,7 +776,8 @@ def _impl_ken_intent_history(query: str, k_prompts: int = 12, limit: int = 15) -
 
 
 def _impl_ken_grep(
-    query: str, mode: str = "literal", language: str | None = None, limit: int = 20
+    query: str, mode: str = "literal", language: str | None = None, limit: int = 20,
+    path: str = ".",
 ) -> dict:
     """Exact-literal or BM25-ranked search over the live worktree.
 
@@ -749,6 +796,7 @@ def _impl_ken_grep(
             language=language,
             limit=limit,
             project_root=_PROJECT_ROOT,
+            path=path,
         )
 
 
@@ -977,8 +1025,9 @@ def ken_find(
     * ``files``   — semantic match over per-file embeddings.
     * ``symbols`` — semantic match over per-symbol embeddings; a bare
       identifier also fuses in an exact-name match.
-    * ``text``    — the live worktree. BM25-ranked by default, or exact
-      substring when *literal* is true. Never stale: read from disk.
+    * ``text``    — live indexed text under *path* (file or directory).
+      BM25-ranked by default, or exact substring when *literal* is true.
+      Ignored, binary and oversized files are skipped.
     * ``tests``   — the tests that cover *query* read as a path.
     * ``wiring``  — routes, CLI commands and env-var triggers that reach a
       handler.
@@ -1106,6 +1155,7 @@ def ken_find(
             mode="literal" if literal else "bm25",
             language=language,
             limit=ranked_limit,
+            path=path,
         )
     if scope == "tests":
         return _impl_ken_find_tests(_project_relative_path(query), limit=ranked_limit)
@@ -1411,8 +1461,19 @@ def ken_related(
             limit=limit,
         )
     if relation == "blast_radius":
-        path = _project_relative_path(target)
+        try:
+            path = _project_relative_path(target)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "code": "invalid_target", "error": str(exc)}
         result = _impl_ken_blast_radius(path, max_hops=max(1, depth))
+        if result.get("ok") is False:
+            if "::" in target:
+                return {
+                    "ok": False, "code": "invalid_target",
+                    "error": "blast_radius expects an indexed file path",
+                    "next_action": "Pass the file path alone or use relation=impact for file::qualname.",
+                }
+            return result
         from ken.checks.integration import related
         assert _PROJECT_ROOT is not None
         result["contracts"] = related(_PROJECT_ROOT, path, limit=limit)
@@ -1588,6 +1649,7 @@ def ken_recall(
     anchor_error: str = "",
     detail: Literal["full", "summary", "answer"] = "full",
     max_chars: int = 3000,
+    scope: Literal["workspace", "all"] = "workspace",
 ) -> Any:
     """Recall what earlier sessions in this project already worked out.
 
@@ -1597,7 +1659,8 @@ def ken_recall(
     file, symbol, tool or error message, *topic* walks the findings graph
     from a known finding, *path* returns everything known about a file,
     *query* searches by meaning, *tag* filters exactly. With none of them,
-    returns the most recent findings.
+    returns the most recent findings for the active workspace (pass
+    ``scope="all"`` to include findings from other workspaces).
 
     The ``anchor_*`` arguments answer "what should I know before doing
     this?" and combine with OR — pass every anchor the action has and get
@@ -1619,6 +1682,9 @@ def ken_recall(
 
     if detail not in {"full", "summary", "answer"} or not 300 <= max_chars <= 20000:
         return {"ok": False, "error": "detail must be full/summary/answer; max_chars must be 300..20000"}
+    if scope not in {"workspace", "all"}:
+        return {"ok": False, "error": "scope must be workspace or all"}
+    active_workspace = _PROJECT_ROOT if scope == "workspace" else None
     if detail == "answer" and topic and not any((anchor_file, anchor_symbol, anchor_tool, anchor_error)):
         from ken.knowledge.context import compact
         from ken.knowledge.records import for_topics
@@ -1626,14 +1692,20 @@ def ken_recall(
         with _conn() as conn:
             hits = for_topics(conn, [topic], root=_PROJECT_ROOT)
             return compact(hits, max_chars, detail="answer")
-    result = _select_memories(query, path, topic, tag, limit, min_score,
-                              anchor_file, anchor_symbol, anchor_tool, anchor_error)
+    result = _select_memories(
+        query, path, topic, tag, limit, min_score,
+        anchor_file, anchor_symbol, anchor_tool, anchor_error,
+        workspace=active_workspace,
+    )
     with _conn() as conn:
         return recall_view(conn, result, root=_PROJECT_ROOT, detail=detail, max_chars=max_chars)
 
 
-def _select_memories(query, path, topic, tag, limit, min_score,
-                     anchor_file, anchor_symbol, anchor_tool, anchor_error):
+def _select_memories(
+    query, path, topic, tag, limit, min_score,
+    anchor_file, anchor_symbol, anchor_tool, anchor_error,
+    *, workspace: Path | str | None = None,
+):
     anchors = {
         "file": anchor_file, "symbol": anchor_symbol,
         "tool": anchor_tool, "error": anchor_error,
@@ -1642,14 +1714,14 @@ def _select_memories(query, path, topic, tag, limit, min_score,
         from ken.memory import recall_by_anchor
 
         with _conn() as conn:
-            return recall_by_anchor(conn, anchors, limit=limit)
+            return recall_by_anchor(conn, anchors, limit=limit, workspace=workspace)
     if topic:
         return _impl_ken_related_findings(topic, limit=limit)
     if path:
         return _impl_ken_file_findings(path, limit=limit)
     if query:
-        return _impl_ken_recall(query, limit=limit, min_score=min_score)
-    return _impl_ken_findings(limit=limit, tag=tag or None)
+        return _impl_ken_recall(query, limit=limit, min_score=min_score, workspace=workspace)
+    return _impl_ken_findings(limit=limit, tag=tag or None, workspace=workspace)
 
 
 @ken_tool

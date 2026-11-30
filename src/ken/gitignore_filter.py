@@ -30,17 +30,55 @@ ALWAYS_IGNORE = (
     ".hg/",
     ".svn/",
     ".claude/",        # claude code's local workspace state
+    ".infinidev/",     # Infinidev's local workspace state
     ".agents/skills/", # assistant examples must not compete with project code
+    ".agents/plugins/ken/",
     ".opencode/skills/",
     ".dsh/skills/",
     "__pycache__/",
     "*.pyc",
     ".venv/",
     "node_modules/",
+    "vendor/",
+    "third_party/",
     "target/",
     "dist/",
     "build/",
     ".DS_Store",
+    # Lockfiles and minified/generated bundles carry high token volume with no source signal.
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "*.min.js",
+    "*.min.css",
+    "*.map",
+    # Binary media, fonts, archives, compiled artifacts and model/database files.
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.ico",
+    "*.pdf",
+    "*.woff",
+    "*.woff2",
+    "*.ttf",
+    "*.otf",
+    "*.zip",
+    "*.tar",
+    "*.gz",
+    "*.wasm",
+    "*.onnx",
+    "*.npy",
+    "*.npz",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.db",
 )
 
 
@@ -90,6 +128,13 @@ class GitignoreMatcher:
             if result.include is not None:
                 ignored = bool(result.include)
         return bool(ignored)
+
+    def is_ignored_file(self, rel: Path) -> bool:
+        """Check a known file without traversing its parent directories."""
+        return self.is_ignored(rel) or any(
+            parent != Path(".") and self.is_ignored(parent, is_dir=True)
+            for parent in rel.parents
+        )
 
     def _applicable_specs(self, rel: Path) -> list[_ScopedSpec]:
         specs: list[_ScopedSpec] = []

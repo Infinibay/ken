@@ -153,7 +153,9 @@ def rank(
     lexical_files, lexical_symbols = channels.lexical_scores(
         conn, prompt, agent_id=agent_id, project_root=project_root
     )
-    findings = channels.finding_scores(conn, prompt_embedding)
+    findings = channels.finding_scores(
+        conn, prompt_embedding, project_root=project_root
+    )
 
     if _trace is not None:
         _trace.channels = {
@@ -219,7 +221,9 @@ def rank(
     boosts.apply_language_intent(files, symbols, prompt)
     capture("language_intent")
     if project_root is not None:
-        files, symbols = _drop_missing_paths(project_root, files, symbols)
+        files, symbols = _filter_workspace_paths(project_root, files, symbols)
+    else:
+        files, symbols = _drop_ephemeral_scratch_paths(files, symbols)
 
     files.sort(reverse=True)
     symbols.sort(reverse=True)
@@ -240,39 +244,105 @@ def rank(
     return result
 
 
-def _drop_missing_paths(
-    project_root: Path,
+_EPHEMERAL_PATH_MARKERS = (
+    "/.gemini/antigravity/brain/",
+    ".gemini/antigravity/brain/",
+    "/.claude/projects/",
+    "/.codex/sessions/",
+)
+
+
+def is_ephemeral_scratch_path(path: str) -> bool:
+    """Return True for agent scratch/brain artifact paths that should never rank."""
+    normalized = path.replace("\\", "/").strip()
+    if not normalized:
+        return True
+    lower = normalized.lower()
+    if any(marker in lower for marker in _EPHEMERAL_PATH_MARKERS):
+        return True
+    parts = [p for p in lower.split("/") if p]
+    if "brain" in parts and ("scratch" in parts or ".system_generated" in parts):
+        return True
+    return False
+
+
+def _drop_ephemeral_scratch_paths(
     files: list[RankedItem],
     symbols: list[RankedItem],
 ) -> tuple[list[RankedItem], list[RankedItem]]:
-    """Remove ranked files/symbols whose indexed path no longer exists."""
-    root = project_root.resolve()
-    live_files = [it for it in files if _path_exists(root, it.target)]
+    live_files = [it for it in files if not is_ephemeral_scratch_path(it.target)]
     live_symbols = [
-        it for it in symbols
-        if (path := _symbol_target_path(it.target)) is not None
-        and _path_exists(root, path)
+        it
+        for it in symbols
+        if (parsed := _split_symbol_target(it.target)) is not None
+        and not is_ephemeral_scratch_path(parsed[1])
     ]
     return live_files, live_symbols
 
 
-def _path_exists(root: Path, rel: str) -> bool:
-    try:
-        return (root / rel).exists()
-    except OSError:
-        return False
+def _filter_workspace_paths(
+    project_root: Path,
+    files: list[RankedItem],
+    symbols: list[RankedItem],
+) -> tuple[list[RankedItem], list[RankedItem]]:
+    """Keep only existing files/symbols inside *project_root*, normalized to relative paths."""
+    root = project_root.expanduser().resolve()
+    by_rel: dict[str, RankedItem] = {}
+    for it in files:
+        rel = _workspace_relative_existing(root, it.target)
+        if rel is None:
+            continue
+        candidate = it if rel == it.target else replace(it, target=rel)
+        existing = by_rel.get(rel)
+        if existing is None or candidate.score > existing.score:
+            by_rel[rel] = candidate
+    live_files = list(by_rel.values())
+
+    live_symbols: list[RankedItem] = []
+    seen_symbols: set[str] = set()
+    for it in symbols:
+        parsed = _split_symbol_target(it.target)
+        if parsed is None:
+            continue
+        qualname, path, line_no = parsed
+        rel = _workspace_relative_existing(root, path)
+        if rel is None:
+            continue
+        target = it.target if rel == path else f"{qualname} ({rel}:{line_no})"
+        if target in seen_symbols:
+            continue
+        seen_symbols.add(target)
+        live_symbols.append(it if target == it.target else replace(it, target=target))
+    return live_files, live_symbols
 
 
-def _symbol_target_path(target: str) -> str | None:
+_drop_missing_paths = _filter_workspace_paths
+
+
+def _workspace_relative_existing(root: Path, raw: str) -> str | None:
+    if is_ephemeral_scratch_path(raw):
+        return None
     try:
-        _qualname, location = target.rsplit(" (", 1)
+        supplied = Path(raw).expanduser()
+        candidate = supplied.resolve() if supplied.is_absolute() else (root / supplied).resolve()
+        rel = candidate.relative_to(root)
+        if rel == Path(".") or not candidate.exists():
+            return None
+        return rel.as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _split_symbol_target(target: str) -> tuple[str, str, str] | None:
+    try:
+        qualname, location = target.rsplit(" (", 1)
         path, line = location.rsplit(":", 1)
     except ValueError:
         return None
     if not line.endswith(")"):
         return None
     line_no = line[:-1]
-    return path if line_no.isdigit() else None
+    return (qualname, path, line_no) if line_no.isdigit() else None
 
 
 __all__ = [

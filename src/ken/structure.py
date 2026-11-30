@@ -236,6 +236,15 @@ _ROUTE_ATTRS = {"route", "get", "post", "put", "patch", "delete", "websocket",
                 "deletemapping", "patchmapping",
                 "query", "mutation", "subscription"}
 _CLI_ATTRS = {"command", "group", "add_parser", "add_subparsers"}
+# Pure language, typing, or runtime-context decorators that are not application
+# wiring entrypoints when used without a string literal trigger.
+_IGNORED_DECORATORS = {
+    "classmethod", "staticmethod", "property", "abstractmethod",
+    "override", "final", "overload", "dataclass", "wraps",
+    "lru_cache", "cache", "cached_property", "contextmanager",
+    "asynccontextmanager", "no_grad", "inference_mode", "enable_grad",
+    "setter", "deleter", "getter",
+}
 _CALLEE_NODE_TYPES = ("call", "call_expression", "attribute", "member_expression",
                       "identifier", "scoped_identifier")
 
@@ -253,8 +262,9 @@ def extract_wiring(source: bytes, language: str) -> list[WireSite]:
             site = _wiring_from_decorator(node, source)
             if site is not None:
                 out.append(site)
-        elif node.type == "call":  # python os.getenv(...)
+        elif node.type == "call":  # python os.getenv(...), parser.add_argument(...)
             out.extend(_wiring_from_env_call(node, source))
+            out.extend(_wiring_from_cli_call(node, source))
         elif node.type == "subscript":  # python os.environ['KEY']
             out.extend(_wiring_from_subscript(node, source))
         elif node.type == "member_expression":  # JS/TS process.env.KEY
@@ -344,7 +354,19 @@ def _wiring_from_decorator(node: Node, src: bytes) -> WireSite | None:
         return WireSite("route", literal or dotted, dotted, line)
     if attr.lower() in _CLI_ATTRS:
         return WireSite("cli", literal or dotted, dotted, line)
+    if not literal and attr.lower() in _IGNORED_DECORATORS:
+        return None
     return WireSite("decorator", literal or attr or dotted, attr or dotted, line)
+
+
+def _wiring_from_cli_call(node: Node, src: bytes) -> list[WireSite]:
+    """`parser.add_argument('--scale', ...)` / `sub.add_parser('run')` -> CLI WireSite."""
+    dotted = _text(node.child_by_field_name("function"), src)
+    last = dotted.rsplit(".", 1)[-1]
+    if last not in ("add_argument", "add_parser"):
+        return []
+    flag = _first_string(node.child_by_field_name("arguments"), src)
+    return [WireSite("cli", flag, dotted, node.start_point[0] + 1)] if flag else []
 
 
 def _wiring_from_env_call(node: Node, src: bytes) -> list[WireSite]:

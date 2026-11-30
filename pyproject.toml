@@ -70,7 +70,10 @@ dependencies = [
 # Mac. There is nothing to offer instead — ONNX Runtime has no MPS provider, so
 # the fastembed backend stays on the CPU there (where its small models are
 # already fast). Apple Silicon GPU acceleration lives in the `torch` extra.
-gpu = ["fastembed-gpu>=0.5; sys_platform != 'darwin'"]
+gpu = [
+    "fastembed-gpu>=0.5; sys_platform != 'darwin'",
+    "onnxruntime-gpu; sys_platform != 'darwin'",
+]
 
 # The torch backend: `pip install ken-rank[torch]` adds sentence-transformers
 # (which pulls torch) so ken can run stronger models fastembed does not ship —

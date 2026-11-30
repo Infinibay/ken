@@ -62,6 +62,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("ci_symbols", "vec_slot", "INTEGER"),
     ("ci_intent_sources", "vec_slot", "INTEGER"),
     ("ci_passages", "implementation_start_line", "INTEGER"),
+    ("cr_findings", "workspace", "TEXT"),
 )
 
 #: Reclaiming a vector slot has to survive ``ON DELETE CASCADE``: dropping a
@@ -88,6 +89,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # exists on databases created before it.
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ci_imports_resolution ON ci_imports(resolution)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ci_retrieval_embeddings_dim "
+        "ON ci_retrieval_embeddings(view,model_revision,dimension)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ci_passages_file_order "
+        "ON ci_passages(file_id, line_start, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ci_symbols_file_order "
+        "ON ci_symbols(file_id, line_start, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cr_findings_workspace "
+        "ON cr_findings(workspace)"
     )
     for table in ("ci_files", "ci_symbols", "ci_intent_sources"):
         # Partial + unique: the read path resolves scored slots back to rows

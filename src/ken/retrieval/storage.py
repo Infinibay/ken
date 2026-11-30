@@ -29,6 +29,8 @@ def replace_file_passages(conn: sqlite3.Connection, file_id: int,
                for r in conn.execute("SELECT * FROM ci_symbols WHERE file_id=?", (file_id,))}
     conn.execute("DELETE FROM ci_passages WHERE file_id=?", (file_id,))
     ids = []
+    length_rows: list[tuple[int, str, int]] = []
+    term_rows: list[tuple[int, str, str, int]] = []
     for p in passages:
         symbol_id = None
         if p.entity.qualname is not None:
@@ -49,10 +51,19 @@ def replace_file_passages(conn: sqlite3.Connection, file_id: int,
         ids.append(passage_id)
         for name, text in p.fields.items():
             counts = Counter(code_tokens(text))
-            conn.execute("INSERT INTO ci_passage_lengths(passage_id,field,length) VALUES (?,?,?)",
-                         (passage_id, name, sum(counts.values())))
-            conn.executemany("INSERT INTO ci_passage_terms(passage_id,field,term,tf) VALUES (?,?,?,?)",
-                             [(passage_id, name, term, count) for term, count in counts.items()])
+            length_rows.append((passage_id, name, sum(counts.values())))
+            for term, count in counts.items():
+                term_rows.append((passage_id, name, term, count))
+    if length_rows:
+        conn.executemany(
+            "INSERT INTO ci_passage_lengths(passage_id,field,length) VALUES (?,?,?)",
+            length_rows,
+        )
+    if term_rows:
+        conn.executemany(
+            "INSERT INTO ci_passage_terms(passage_id,field,term,tf) VALUES (?,?,?,?)",
+            term_rows,
+        )
     digest = source_hash or (passages[0].source_hash if passages else hashlib.sha256(b"").hexdigest())
     if any(p.source_hash != digest for p in passages):
         raise ValueError("mixed source generations in passage replacement")
@@ -80,36 +91,91 @@ def load_passage_map(conn: sqlite3.Connection, ids: Sequence[int] | None = None)
     if not source_extractor_current(conn):
         from ken.retrieval.embedding_store import IndexVersionError
         raise IndexVersionError("source extraction policy changed; prepare the search index again")
-    sql = ("SELECT p.*, f.path,f.language,r.source_hash FROM ci_passages p "
-           "JOIN ci_files f ON f.id=p.file_id JOIN ci_retrieval_files r ON r.file_id=p.file_id ")
-    params = list(ids) if ids is not None else []
-    if ids is not None:
-        sql += "WHERE p.id IN (" + ",".join("?" for _ in ids) + ") "
-    rows = conn.execute(sql + "ORDER BY p.file_id,p.line_start,p.id", params).fetchall()
+    cur = conn.cursor()
+    cur.row_factory = None
+    select_passages = (
+        "SELECT p.id, p.file_id, p.symbol_id, p.line_start, p.line_end, "
+        "       p.fields_json, p.role, p.split_reason, p.implementation_start_line, "
+        "       f.path, f.language, r.source_hash "
+        "FROM ci_passages p "
+        "JOIN ci_files f ON f.id=p.file_id "
+        "JOIN ci_retrieval_files r ON r.file_id=p.file_id "
+    )
+    if ids is None:
+        rows = cur.execute(select_passages + "ORDER BY p.file_id, p.line_start, p.id").fetchall()
+    else:
+        rows = []
+        id_list = list(ids)
+        for start in range(0, len(id_list), 500):
+            batch = id_list[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows.extend(
+                cur.execute(
+                    select_passages + f"WHERE p.id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+            )
+        rows.sort(key=lambda r: (r[1], r[3], r[0]))
     if not rows:
         return {}
-    file_ids = sorted({r["file_id"] for r in rows})
+
     symbols: dict[int, tuple[EntityKey, Span]] = {}
     ordinals: dict[tuple[str, str, str], int] = {}
-    for row in conn.execute(
-        "SELECT s.*, f.path FROM ci_symbols s JOIN ci_files f ON f.id=s.file_id "
-        "WHERE s.file_id IN (" + ",".join("?" for _ in file_ids) + ") "
-        "ORDER BY s.file_id,s.line_start,s.id", file_ids
-    ):
-        key = (row["path"], row["kind"], row["qualname"])
-        ordinal = ordinals.get(key, 0)
-        ordinals[key] = ordinal + 1
-        name = row["qualname"] or row["name"]
-        owner = name.rsplit(".", 1)[0] if "." in name else None
-        symbols[row["id"]] = (EntityKey(row["path"], row["kind"], name, owner, ordinal),
-                              Span(row["line_start"], row["line_end"]))
+    select_symbols = (
+        "SELECT s.id, s.kind, s.name, s.qualname, s.line_start, s.line_end, f.path "
+        "FROM ci_symbols s JOIN ci_files f ON f.id=s.file_id "
+    )
+    if ids is None:
+        sym_rows = cur.execute(select_symbols + "ORDER BY s.file_id, s.line_start, s.id")
+        for sid, kind, raw_name, qualname, line_start, line_end, path in sym_rows:
+            key = (path, kind, qualname)
+            ordinal = ordinals.get(key, 0)
+            ordinals[key] = ordinal + 1
+            name = qualname or raw_name
+            owner = name.rsplit(".", 1)[0] if "." in name else None
+            symbols[sid] = (EntityKey(path, kind, name, owner, ordinal), Span(line_start, line_end))
+    else:
+        file_ids = sorted({r[1] for r in rows})
+        for start in range(0, len(file_ids), 500):
+            batch = file_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            sym_rows = cur.execute(
+                select_symbols + f"WHERE s.file_id IN ({placeholders}) "
+                "ORDER BY s.file_id, s.line_start, s.id",
+                batch,
+            )
+            for sid, kind, raw_name, qualname, line_start, line_end, path in sym_rows:
+                key = (path, kind, qualname)
+                ordinal = ordinals.get(key, 0)
+                ordinals[key] = ordinal + 1
+                name = qualname or raw_name
+                owner = name.rsplit(".", 1)[0] if "." in name else None
+                symbols[sid] = (EntityKey(path, kind, name, owner, ordinal), Span(line_start, line_end))
+
+    loads = json.loads
     out: dict[int, Passage] = {}
-    for row in rows:
-        span = Span(row["line_start"], row["line_end"])
-        identity, extent = symbols.get(row["symbol_id"], (EntityKey(row["path"], "module", None), span))
-        out[row["id"]] = Passage(identity, span, json.loads(row["fields_json"]), row["source_hash"],
-                                extent, row["language"] or "text", row["role"], row["split_reason"],
-                                implementation_start_line=row["implementation_start_line"])
+    for (
+        pid, _file_id, symbol_id, line_start, line_end,
+        fields_json, role, split_reason, impl_start,
+        path, language, source_hash,
+    ) in rows:
+        span = Span(line_start, line_end)
+        sym = symbols.get(symbol_id) if symbol_id is not None else None
+        if sym is not None:
+            identity, extent = sym
+        else:
+            identity, extent = EntityKey(path, "module", None), span
+        out[pid] = Passage(
+            identity,
+            span,
+            loads(fields_json),
+            source_hash,
+            extent,
+            language or "text",
+            role,
+            split_reason,
+            implementation_start_line=impl_start,
+        )
     return out
 
 

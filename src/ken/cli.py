@@ -89,18 +89,30 @@ def _build_parser() -> argparse.ArgumentParser:
         "--deepseek",
         action="store_true",
         help="install DeepSeek Harness MCP overlay and skills in .dsh/skills "
-        "(.agents/skills when combined with --codex)",
+        "(.agents/skills when combined with --codex or --antigravity)",
+    )
+    p_install.add_argument(
+        "--antigravity",
+        action="store_true",
+        help="install Antigravity plugin (MCP + hooks in .agents/plugins/ken) "
+        "and project skills in .agents/skills",
     )
     p_install.add_argument(
         "--embed",
         action="store_true",
-        help="compute file and symbol embeddings during install instead of lazily",
+        help="compute file and symbol embeddings and prepare local semantic search during install",
     )
     p_install.add_argument(
         "--embed-limit",
         type=int,
         default=None,
         help="with --embed, eagerly embed at most N prioritized files; index the rest structurally",
+    )
+    p_install.add_argument(
+        "--retrieval-prepare",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --embed, also run `ken retrieval prepare` (default: enabled with --embed)",
     )
     p_install.add_argument(
         "--no-wire",
@@ -150,6 +162,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="pass --opencode to the project install step",
     )
     p_reinstall.add_argument(
+        "--antigravity",
+        action="store_true",
+        help="pass --antigravity to the project install step",
+    )
+    p_reinstall.add_argument(
         "--embed",
         action="store_true",
         help="pass --embed to the project install step",
@@ -159,6 +176,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="with --embed, eagerly embed at most N prioritized files during project install",
+    )
+    p_reinstall.add_argument(
+        "--retrieval-prepare",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="pass --retrieval-prepare / --no-retrieval-prepare to the project install step",
+    )
+    p_reinstall.add_argument(
+        "--gpu",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="install with onnxruntime-gpu (default: auto-detect NVIDIA GPU on Linux)",
     )
 
     p_status = sub.add_parser("status", help="show ken project status")
@@ -405,16 +434,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_hook = sub.add_parser("hook", help="hook handlers invoked by coding agents")
     hook_sub = p_hook.add_subparsers(dest="hook_cmd", required=True)
-    hook_sub.add_parser("session-start")
-    hook_sub.add_parser("session-end")
-    hook_sub.add_parser("user-prompt")
-    hook_sub.add_parser("stop")
+    for hook_name in ("session-start", "session-end", "user-prompt", "stop"):
+        p_h = hook_sub.add_parser(hook_name)
+        p_h.add_argument(
+            "--host",
+            choices=("default", "antigravity"),
+            default="default",
+            help="hook payload/response dialect (default: Claude/Codex)",
+        )
     p_tool = hook_sub.add_parser("tool-call")
     p_tool.add_argument("--phase", choices=("pre", "post"), required=True)
+    p_tool.add_argument(
+        "--host",
+        choices=("default", "antigravity"),
+        default="default",
+        help="hook payload/response dialect (default: Claude/Codex)",
+    )
 
     p_mcp = sub.add_parser("mcp", help="run as MCP stdio server")
     p_mcp.add_argument(
-        "path", nargs="?", default=".", help="project path (default: cwd)"
+        "path",
+        nargs="?",
+        default=None,
+        help="project path (default: KEN_PROJECT_ROOT, PLUGIN_ROOT, or cwd)",
     )
 
     p_tools = sub.add_parser(
@@ -490,6 +532,12 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         and not args.embed
     ):
         parser.error("--embed-limit requires --embed")
+    if (
+        args.cmd in {"install", "reinstall"}
+        and args.retrieval_prepare is not None
+        and not args.embed
+    ):
+        parser.error("--retrieval-prepare/--no-retrieval-prepare requires --embed")
 
     if args.cmd == "structural":
         from ken.structural.cli import dispatch
@@ -501,18 +549,21 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cmd == "install":
         from ken.install import install
 
-        install(
-            Path(args.path),
-            verbose=not args.quiet,
-            force_claude=args.claude,
-            force_codex=args.codex,
-            force_opencode=args.opencode,
-            force_deepseek=args.deepseek,
-            embed=args.embed,
-            embed_limit=args.embed_limit,
-            no_wire=args.no_wire,
-            agents_md=args.agents_md,
-        )
+        install_kwargs: dict[str, Any] = {
+            "verbose": not args.quiet,
+            "force_claude": args.claude,
+            "force_codex": args.codex,
+            "force_opencode": args.opencode,
+            "force_deepseek": args.deepseek,
+            "force_antigravity": args.antigravity,
+            "embed": args.embed,
+            "embed_limit": args.embed_limit,
+            "no_wire": args.no_wire,
+            "agents_md": args.agents_md,
+        }
+        if args.retrieval_prepare is not None:
+            install_kwargs["prepare_retrieval"] = args.retrieval_prepare
+        install(Path(args.path), **install_kwargs)
         return 0
 
     if args.cmd == "reinstall":
@@ -524,8 +575,11 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             force_codex=args.codex,
             force_opencode=args.opencode,
             force_deepseek=args.deepseek,
+            force_antigravity=args.antigravity,
             embed=args.embed,
             embed_limit=args.embed_limit,
+            prepare_retrieval=args.retrieval_prepare,
+            gpu=args.gpu,
         )
 
     if args.cmd == "status":
@@ -672,7 +726,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cmd == "mcp":
         from ken.mcp.server import run as run_mcp
 
-        return run_mcp(Path(args.path))
+        return run_mcp(Path(args.path) if args.path is not None else None)
 
     if args.cmd == "tools":
         if args.tool in {'find', 'ken_find'} and not args.list:
@@ -706,8 +760,11 @@ def _reinstall_cli(
     force_codex: bool,
     force_opencode: bool,
     force_deepseek: bool,
+    force_antigravity: bool = False,
     embed: bool,
     embed_limit: int | None,
+    prepare_retrieval: bool | None = None,
+    gpu: bool | None = None,
 ) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     if not (repo_root / "pyproject.toml").is_file():
@@ -721,12 +778,18 @@ def _reinstall_cli(
         print("error: uv is required for `ken reinstall`", file=sys.stderr)
         return 1
 
+    use_gpu = (
+        gpu
+        if gpu is not None
+        else (sys.platform.startswith("linux") and Path("/dev/nvidia0").exists())
+    )
     reinstall_cmd = [
         uv,
         "tool",
         "install",
         "--editable",
         str(repo_root),
+        *(["--with", "onnxruntime-gpu", "--with", "nvidia-cudnn-cu12"] if use_gpu else []),
         "--force",
         "--reinstall",
         "--refresh",
@@ -735,6 +798,21 @@ def _reinstall_cli(
     stderr = subprocess.DEVNULL if quiet else None
     try:
         subprocess.run(reinstall_cmd, check=True, stdout=stdout, stderr=stderr)
+        if use_gpu:
+            ken_bin = shutil.which("ken")
+            if ken_bin:
+                try:
+                    first_line = Path(ken_bin).read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+                    tool_python = first_line[2:].strip() if first_line.startswith("#!") else ""
+                    if tool_python and Path(tool_python).is_file():
+                        subprocess.run(
+                            [uv, "pip", "install", "--python", tool_python, "--no-deps", "--reinstall", "onnxruntime-gpu"],
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                except OSError:
+                    pass
     except subprocess.CalledProcessError as exc:
         print(
             f"error: CLI reinstall failed with exit code {exc.returncode}",
@@ -760,10 +838,16 @@ def _reinstall_cli(
         install_cmd.append("--opencode")
     if force_deepseek:
         install_cmd.append("--deepseek")
+    if force_antigravity:
+        install_cmd.append("--antigravity")
     if embed:
         install_cmd.append("--embed")
     if embed_limit is not None:
         install_cmd.extend(["--embed-limit", str(embed_limit)])
+    if prepare_retrieval is True:
+        install_cmd.append("--retrieval-prepare")
+    elif prepare_retrieval is False:
+        install_cmd.append("--no-retrieval-prepare")
     try:
         subprocess.run(install_cmd, check=True, stdout=stdout, stderr=stderr)
     except subprocess.CalledProcessError as exc:

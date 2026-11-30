@@ -12,16 +12,17 @@ Steps:
   7. Merge Codex hooks and MCP config into `.codex/` when Codex is
      requested/detected.
   8. Register the ken MCP server in ``opencode.json`` / ``opencode.jsonc``
-     for OpenCode, or create a project-local Cordis overlay for DeepSeek.
+     for OpenCode, create a project-local Cordis overlay for DeepSeek, or
+     create a project-local plugin in ``.agents/plugins/ken/`` for Antigravity.
   9. Install bundled, problem-oriented skills for the selected agents.
   10. Run the initial code index, verbose by default. Embeddings are
      optional via ``ken install --embed`` because full-repo embedding can
      be expensive on very large codebases.
 
-``ken install --claude`` / ``--codex`` / ``--opencode`` / ``--deepseek`` force wiring for
-their respective agents. Without explicit flags, install detects existing
-`.claude/` / `.codex/` / `opencode.json` / `.dsh/` project config; fresh projects
-default to Claude.
+``ken install --claude`` / ``--codex`` / ``--opencode`` / ``--deepseek`` /
+``--antigravity`` force wiring for their respective agents. Without explicit
+flags, install detects existing `.claude/` / `.codex/` / `opencode.json` /
+`.dsh/` / Antigravity project config; fresh projects default to Claude.
 
 Idempotent. Re-running on an installed project re-applies the schema
 (noop), re-merges hooks (dedup), and runs an incremental re-index
@@ -40,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ken import _paths
+from ken.antigravity_template import project_uses_antigravity, wire_antigravity
 from ken.db import connect, init_schema, set_meta
 from ken.deepseek_template import launch_command, wire_deepseek
 from ken.gitignore_filter import iter_files
@@ -100,10 +102,12 @@ def install(
     force_codex: bool = False,
     force_opencode: bool = False,
     force_deepseek: bool = False,
+    force_antigravity: bool = False,
     embed: bool = False,
     embed_limit: int | None = None,
     no_wire: bool = False,
     agents_md: bool | None = None,
+    prepare_retrieval: bool = True,
 ) -> InstallResult:
     """Install ken into *project_path*.  Prints progress to stdout.
 
@@ -145,6 +149,17 @@ def install(
     conn = connect(db_p)
     try:
         init_schema(conn)
+        from ken.retrieval.embedding_store import IndexVersionError
+        from ken.retrieval.indexing import ProjectionIndexer
+
+        try:
+            ProjectionIndexer.for_active(conn)
+        except IndexVersionError as exc:
+            raise SystemExit(
+                f"error: {exc}\n"
+                "From the project root, run `ken retrieval index --path . --prune`, "
+                "then retry installation if you need to update the wiring."
+            ) from None
         set_meta(conn, "project_id", meta["project_id"])
         set_meta(conn, "ken_version", _ken_version())
         # Pin the project's embedding model (records the recommended default
@@ -162,7 +177,14 @@ def install(
         _ensure_gitignore(root, verbose=verbose)
 
         if no_wire:
-            install_claude, install_codex, install_opencode, install_deepseek = (
+            (
+                install_claude,
+                install_codex,
+                install_opencode,
+                install_deepseek,
+                install_antigravity,
+            ) = (
+                False,
                 False,
                 False,
                 False,
@@ -171,14 +193,19 @@ def install(
             if verbose:
                 print("[hooks] --no-wire: skipping assistant hooks, MCP, and skills")
         else:
-            install_claude, install_codex, install_opencode, install_deepseek = (
-                _detect_agent_wiring(
-                    root,
-                    force_claude=force_claude,
-                    force_codex=force_codex,
-                    force_opencode=force_opencode,
-                    force_deepseek=force_deepseek,
-                )
+            (
+                install_claude,
+                install_codex,
+                install_opencode,
+                install_deepseek,
+                install_antigravity,
+            ) = _detect_agent_wiring(
+                root,
+                force_claude=force_claude,
+                force_codex=force_codex,
+                force_opencode=force_opencode,
+                force_deepseek=force_deepseek,
+                force_antigravity=force_antigravity,
             )
 
         # Step 4: Claude Code hooks + MCP registration.
@@ -204,6 +231,17 @@ def install(
                 "[opencode] OpenCode config not detected — skipping opencode.json wiring"
             )
 
+        # Step 4d: Antigravity plugin (MCP + hooks).
+        if install_antigravity:
+            try:
+                wire_antigravity(root, verbose=verbose)
+            except ValueError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+        elif verbose:
+            print(
+                "[antigravity] Antigravity config not detected — skipping .agents/plugins/ken wiring"
+            )
+
         # Skills follow the same host selection as hooks and MCP.
         try:
             if install_deepseek:
@@ -214,9 +252,25 @@ def install(
                 codex=install_codex,
                 opencode=install_opencode,
                 deepseek=install_deepseek,
+                antigravity=install_antigravity,
             ).report(verbose=verbose, root=root)
-            if verbose and install_codex and install_deepseek:
-                print("[skills] Codex and DeepSeek share .agents/skills")
+            if verbose:
+                shared = [
+                    name
+                    for name, enabled in (
+                        ("Codex", install_codex),
+                        ("Antigravity", install_antigravity),
+                        ("DeepSeek", install_deepseek),
+                    )
+                    if enabled
+                ]
+                if len(shared) >= 2 and (install_codex or install_antigravity):
+                    joined = (
+                        " and ".join(shared)
+                        if len(shared) == 2
+                        else f"{', '.join(shared[:-1])}, and {shared[-1]}"
+                    )
+                    print(f"[skills] {joined} share .agents/skills")
         except ValueError as exc:
             raise SystemExit(f"error: {exc}") from exc
 
@@ -287,6 +341,8 @@ def install(
                 f"io-errors={stats.skipped_io_error}, "
                 f"symbols={stats.symbols}, imports={stats.imports}"
             )
+        if embed and prepare_retrieval:
+            _prepare_retrieval(conn, root, verbose=verbose)
     finally:
         conn.close()
 
@@ -305,6 +361,8 @@ def install(
             print(f'         `trust_level = "trusted"` to ~/.codex/config.toml)')
         if install_opencode:
             print(f"  next: cd {root} && opencode")
+        if install_antigravity:
+            print(f"  next: open {root} in Antigravity (or `cd {root} && agy`)")
 
     # Even --quiet must surface the explicit overlay required by this host.
     if install_deepseek:
@@ -327,23 +385,53 @@ def _detect_agent_wiring(
     force_codex: bool,
     force_opencode: bool = False,
     force_deepseek: bool = False,
-) -> tuple[bool, bool, bool, bool]:
-    """Return selected Claude, Codex, OpenCode, and DeepSeek integrations.
+    force_antigravity: bool = False,
+) -> tuple[bool, bool, bool, bool, bool]:
+    """Return selected Claude, Codex, OpenCode, DeepSeek, and Antigravity integrations.
 
     Fresh projects keep the original Claude-first default. Once a
     project has agent-local config, re-installs follow those signals so
     `ken reinstall .` does not create config for an agent the project
     does not use.
     """
-    if force_claude or force_codex or force_opencode or force_deepseek:
-        return force_claude, force_codex, force_opencode, force_deepseek
+    if (
+        force_claude
+        or force_codex
+        or force_opencode
+        or force_deepseek
+        or force_antigravity
+    ):
+        return (
+            force_claude,
+            force_codex,
+            force_opencode,
+            force_deepseek,
+            force_antigravity,
+        )
     uses_claude = _project_uses_claude(root)
     uses_codex = _project_uses_codex(root)
     uses_opencode = _project_uses_opencode(root)
     uses_deepseek = (root / ".dsh").is_dir()
-    if not uses_claude and not uses_codex and not uses_opencode and not uses_deepseek:
+    uses_antigravity = _project_uses_antigravity(root)
+    if (
+        not uses_claude
+        and not uses_codex
+        and not uses_opencode
+        and not uses_deepseek
+        and not uses_antigravity
+    ):
         uses_claude = True
-    return uses_claude, uses_codex, uses_opencode, uses_deepseek
+    return (
+        uses_claude,
+        uses_codex,
+        uses_opencode,
+        uses_deepseek,
+        uses_antigravity,
+    )
+
+
+def _project_uses_antigravity(root: Path) -> bool:
+    return project_uses_antigravity(root)
 
 
 def _project_uses_claude(root: Path) -> bool:
@@ -367,6 +455,32 @@ def _project_uses_opencode(root: Path) -> bool:
             return True
     opencode_dir = root / ".opencode"
     return opencode_dir.is_dir() and any(opencode_dir.iterdir())
+
+
+def _prepare_retrieval(conn, root: Path, *, verbose: bool) -> dict[str, str | int]:
+    """Prepare the local semantic search profile after eager embedding."""
+    import inspect
+
+    from ken.retrieval.best_search import prepare_best
+
+    def progress(message: str) -> None:
+        print(f"[retrieval] {message}", flush=True)
+
+    if verbose:
+        print("[retrieval] preparing local semantic search profile…", flush=True)
+    kwargs: dict[str, object] = {"progress": progress if verbose else None}
+    if "background_contextual" in inspect.signature(prepare_best).parameters:
+        kwargs["background_contextual"] = True
+    try:
+        result = prepare_best(conn, root, **kwargs)
+    except (ValueError, OSError, ImportError, RuntimeError) as exc:
+        raise SystemExit(f"error: retrieval preparation failed: {exc}") from None
+    if verbose and result.get("indexed_files"):
+        print(
+            f"[retrieval] prepared best search: "
+            f"{result['indexed_files']} files, {result['owners']} owners"
+        )
+    return result
 
 
 def _migrate_vectors_if_needed(conn, root: Path, *, verbose: bool) -> None:

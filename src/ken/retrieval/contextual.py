@@ -9,7 +9,7 @@ import numpy as np
 from ken.retrieval.embedding_store import IndexVersionError
 from ken.retrieval.model import Candidate, EntityKey, Passage, merge_spans
 from ken.retrieval.profile import ContextualRetrieval, EncoderSpec, RegisteredEncoder
-from ken.retrieval.source_views import SourceViewSnapshot
+from ken.retrieval.source_views import SourceViewProvider
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class ContextualScores:
     source: OwnerVectorSnapshot
     original: np.ndarray
     expanded: np.ndarray
-    source_views: SourceViewSnapshot | None = None
+    source_views: SourceViewProvider | None = None
     query_vectors: tuple[np.ndarray, np.ndarray] | None = None
 
     def propose(self, owners: Mapping[EntityKey, Sequence[Passage]], *,
@@ -77,7 +77,7 @@ class ContextualScores:
 
 class ContextualRetriever:
     def __init__(self, encoder: RegisteredEncoder, vectors: OwnerVectorSnapshot, *,
-                 source_views: SourceViewSnapshot | None = None):
+                 source_views: SourceViewProvider | None = None):
         if encoder.spec != vectors.model:
             raise ValueError('contextual encoder does not match its pinned source vectors')
         self.encoder, self.vectors = encoder, vectors
@@ -85,7 +85,7 @@ class ContextualRetriever:
                 source_views.query_model != vectors.model
                 or source_views.generation != vectors.generation or source_views.owners != vectors.owners
                 or source_views.source_hashes != vectors.source_hashes
-                or source_views.matrix.shape[1] != vectors.matrix.shape[1]):
+                or source_views.dimension != vectors.matrix.shape[1]):
             raise ValueError('source views must match the complete contextual owner source')
         self.source_views = source_views
 

@@ -268,6 +268,7 @@ def test_status_reports_stale_indexed_files(monkeypatch, capsys, tmp_path):
     assert rc == 0
     assert "index health  : 1 stale files (src/stale.py)" in out
     assert "indexed files are missing on disk" in out
+    assert "ken retrieval index --path . --prune" in out
     report = status_report(root)
     assert report["index_health"] == {"stale_files": 1, "sample": ["src/stale.py"]}
 

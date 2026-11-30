@@ -102,8 +102,8 @@ class _ArrayForest:
 
     def predict(self, matrix: np.ndarray) -> np.ndarray:
         result = np.empty(len(matrix), dtype=np.float64)
-        for start in range(0, len(matrix), 32):
-            batch = matrix[start:start+32]
+        for start in range(0, len(matrix), 64):
+            batch = matrix[start:start+64]
             rows = np.arange(len(batch))[:, None]
             positions = np.tile(self.roots, (len(batch), 1))
             while True:
@@ -192,19 +192,6 @@ class NumericRanker:
             raise ValueError('ranking feature schema mismatch')
         if not np.isfinite(matrix).all():
             raise ValueError('finite ranking features required')
-        if 0 < len(matrix) <= 128:
-            return self._small_batch.predict(matrix)
-        result = np.zeros(len(matrix), dtype=np.float64)
-        for tree in self._trees:
-            pending = [(tree, np.arange(len(matrix)))]
-            while pending:
-                node, indices = pending.pop()
-                if not len(indices):
-                    continue
-                if node.value is not None:
-                    result[indices] += node.value
-                else:
-                    assert node.left is not None and node.right is not None
-                    left = matrix[indices, node.feature] <= node.threshold
-                    pending.extend(((node.left, indices[left]), (node.right, indices[~left])))
-        return result
+        if not len(matrix):
+            return np.zeros(0, dtype=np.float64)
+        return self._small_batch.predict(matrix)

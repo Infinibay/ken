@@ -7,6 +7,7 @@ from typing import Any
 
 from ken.retrieval.embedding_store import IndexVersionError
 from ken.retrieval.model import SearchRequest
+from ken.retrieval.piece_catalog import SourceCatalogError
 from ken.retrieval.service import search
 
 
@@ -43,9 +44,30 @@ def find_best(conn: sqlite3.Connection, root: Path, query: str, *, scope: str = 
         purpose=purpose, limit=limit, max_chars=max_chars, explain=explain, piece_kind=selected)
     try:
         return search_best(conn, root, request).to_dict()
-    except (IndexVersionError, ModelPreparationError) as exc:
+    except SourceCatalogError as exc:
+        return {
+            "ok": False, "code": "source_catalog_stale", "error": str(exc),
+            "next_action": "Check the source path and explicitly refresh the project index with "
+                           "ken retrieval index --path PROJECT --prune before retrying; "
+                           "incomplete search does not establish absence.",
+            "results": [], "coverage": {"complete": False, "scope": "indexed_source_catalog"},
+            "source_validity": {
+                "state": "stale" if exc.reason in {"missing", "changed"} else "unknown",
+                "path": exc.path, "reason": exc.reason,
+                "indexed_source_hashes": exc.indexed_hashes,
+                "current_source_hash": exc.current_hash,
+            },
+        }
+    except IndexVersionError as exc:
         return {"ok": False, "code": "search_preparation_required", "error": str(exc),
-            "next_action": "Run ken retrieval prepare --path PROJECT, then retry.", "results": []}
+                "next_action": "Run ken retrieval prepare --path PROJECT. "
+                               "For missing or ignored files, first run ken retrieval index --path PROJECT --prune.",
+                "results": []}
+    except ModelPreparationError as exc:
+        return {"ok": False, "code": "search_preparation_required", "error": str(exc),
+                "next_action": "Run ken retrieval prepare --path PROJECT, then retry. "
+                               "If the active evidence profile is ready, response_format=evidence can search it meanwhile.",
+                "results": []}
 
 
 def render(response: dict[str, Any], *, diagnostics: bool = False) -> str:

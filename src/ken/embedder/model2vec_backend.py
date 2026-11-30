@@ -68,7 +68,32 @@ class RegisteredStaticEncoder:
         self._term_lock = threading.Lock()
 
     def token_count(self, text: str) -> int:
+        encode = getattr(self.model.tokenizer, "encode", None)
+        if encode is not None:
+            return len(encode(text, add_special_tokens=False).ids)
         return len(self.model.tokenize([text], max_length=None)[0])
+
+    def token_counts(self, texts: list[str]) -> list[int]:
+        if not texts:
+            return []
+        encode_batch = getattr(self.model.tokenizer, "encode_batch", None)
+        if encode_batch is not None:
+            return [
+                len(encoding.ids)
+                for encoding in encode_batch(texts, add_special_tokens=False)
+            ]
+        return [len(ids) for ids in self.model.tokenize(texts, max_length=None)]
+
+    def token_offsets(self, texts: list[str]) -> list[list[tuple[int, int]]]:
+        if not texts:
+            return []
+        encode_batch = getattr(self.model.tokenizer, "encode_batch", None)
+        if encode_batch is None:
+            raise AttributeError("tokenizer does not expose encode_batch")
+        return [
+            encoding.offsets
+            for encoding in encode_batch(texts, add_special_tokens=False)
+        ]
 
     def embed_passages(self, texts: list[str]) -> list[np.ndarray]:
         if not texts:
@@ -152,6 +177,12 @@ class Model2VecEmbedder:
 
     def token_count(self, text: str) -> int:
         return self._load().token_count(text)
+
+    def token_counts(self, texts: list[str]) -> list[int]:
+        return self._load().token_counts(texts) if texts else []
+
+    def token_offsets(self, texts: list[str]) -> list[list[tuple[int, int]]]:
+        return self._load().token_offsets(texts) if texts else []
 
     def embed_passages(self, texts: list[str]) -> list[np.ndarray]:
         return self._load().embed_passages(texts) if texts else []

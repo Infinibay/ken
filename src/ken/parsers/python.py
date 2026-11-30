@@ -79,15 +79,30 @@ def _walk(node: Node, src: bytes, scope_name: str, out: ParsedFile) -> None:
         kind = child.type
         if kind == "function_definition":
             _emit_function(child, src, scope_name, out)
-            # Don't recurse into a function body — nested functions / classes
-            # rarely surface as useful symbols (closures, decorators) and
-            # they bloat the index. infinidev's parser does the same.
+            # Don't recurse into a function body for symbols — nested functions /
+            # classes rarely surface as useful symbols (closures, decorators) and
+            # they bloat the index. Still extract local/lazy imports so dependency
+            # graphs, blast radius, and test discovery include them.
+            body = child.child_by_field_name("body")
+            if body is not None:
+                _walk_imports(body, src, out)
         elif kind == "class_definition":
             _emit_class(child, src, scope_name, out)
         elif kind in ("import_statement", "import_from_statement"):
             _emit_imports(child, src, out)
         else:
             _walk(child, src, scope_name, out)
+
+
+def _walk_imports(node: Node, src: bytes, out: ParsedFile) -> None:
+    """Collect local/lazy imports inside function bodies without emitting nested symbols."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type in ("import_statement", "import_from_statement"):
+            _emit_imports(cur, src, out)
+        elif cur.children:
+            stack.extend(reversed(cur.children))
 
 
 def _emit_function(node: Node, src: bytes, scope_name: str, out: ParsedFile) -> None:

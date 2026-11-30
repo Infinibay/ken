@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 from ken.retrieval.model import EntityKey, Passage, Span, merge_spans
@@ -13,6 +16,19 @@ CALLABLE_KINDS = frozenset({'function', 'method', 'constructor', 'destructor'})
 SYMBOL_KINDS = CALLABLE_KINDS | {'const', 'constant'}
 
 
+class SourceCatalogError(ValueError):
+    """An indexed owner cannot be bound to its current physical source."""
+
+    def __init__(self, path: str, reason: str, indexed_hashes: Sequence[str],
+                 current_hash: str | None = None) -> None:
+        self.path = path
+        self.reason = reason
+        self.indexed_hashes = sorted(set(indexed_hashes))
+        self.current_hash = current_hash
+        super().__init__(f'Source catalog is incomplete: {path} ({reason}); indexed source is stale or unavailable.')
+
+
+@lru_cache(maxsize=65536)
 def entity_id(key: EntityKey) -> str:
     return json.dumps({'path': key.path, **key.to_dict()}, ensure_ascii=False,
                       sort_keys=True, separators=(',', ':'))
@@ -45,24 +61,70 @@ class SourceCatalog:
         self.by_path: dict[str, list[EntityKey]] = defaultdict(list)
         self.lines: dict[str, list[str]] = {}
         self.hashes: dict[str, str] = {}
+        path_targets: dict[str, tuple[Path, list[str]]] = {}
         for key, passages in self.owners.items():
             if not passages:
                 raise ValueError('empty source owner')
-            path = (self.root/key.path).resolve()
-            if not path.is_relative_to(self.root):
-                raise ValueError('source outside root')
-            if key.path not in self.lines:
-                data = path.read_bytes()
-                self.lines[key.path] = data.decode('utf-8').splitlines()
-                self.hashes[key.path] = hashlib.sha256(data).hexdigest()
-            if any(p.source_hash != self.hashes[key.path] for p in passages):
-                raise ValueError('stale source catalog: '+key.path)
+            if key.path not in path_targets:
+                path = (self.root/key.path).resolve()
+                if not path.is_relative_to(self.root):
+                    raise ValueError('source outside root')
+                path_targets[key.path] = (path, [p.source_hash for p in passages])
             self.by_path[key.path].append(key)
+
+        def _load_source(item: tuple[str, tuple[Path, list[str]]]) -> tuple[str, list[str], str]:
+            rel_path, (abs_path, indexed_hashes) = item
+            try:
+                data = abs_path.read_bytes()
+            except FileNotFoundError as exc:
+                raise SourceCatalogError(rel_path, 'missing', indexed_hashes) from exc
+            except OSError as exc:
+                raise SourceCatalogError(rel_path, 'unreadable', indexed_hashes) from exc
+            try:
+                lines = data.decode('utf-8').splitlines()
+            except UnicodeError as exc:
+                raise SourceCatalogError(rel_path, 'undecodable', indexed_hashes) from exc
+            return rel_path, lines, hashlib.sha256(data).hexdigest()
+
+        items = list(path_targets.items())
+        if len(items) >= 128:
+            workers = min(8, os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for rel_path, lines, digest in pool.map(_load_source, items):
+                    self.lines[rel_path] = lines
+                    self.hashes[rel_path] = digest
+        else:
+            for item in items:
+                rel_path, lines, digest = _load_source(item)
+                self.lines[rel_path] = lines
+                self.hashes[rel_path] = digest
+
+        for key, passages in self.owners.items():
+            current_hash = self.hashes[key.path]
+            if any(p.source_hash != current_hash for p in passages):
+                raise SourceCatalogError(key.path, 'changed', [p.source_hash for p in passages], current_hash)
+
         self.classes: dict[EntityKey, EntityKey] = {}
         for keys in self.by_path.values():
-            classes = [key for key in keys if key.kind == 'class']
+            classes_by_qualname: dict[str, list[EntityKey]] = defaultdict(list)
             for key in keys:
-                candidates = [outer for outer in classes if self.encloses(outer, key)]
+                if key.kind == 'class' and key.qualname:
+                    classes_by_qualname[key.qualname].append(key)
+            if not classes_by_qualname:
+                continue
+            for key in keys:
+                qname = key.qualname
+                if not qname or '.' not in qname:
+                    continue
+                candidates: list[EntityKey] = []
+                prefix = qname
+                while '.' in prefix:
+                    prefix = prefix.rsplit('.', 1)[0]
+                    outers = classes_by_qualname.get(prefix)
+                    if outers:
+                        for outer in outers:
+                            if self.encloses(outer, key):
+                                candidates.append(outer)
                 if candidates:
                     candidates.sort(key=lambda k: (self.extent(k)[1]-self.extent(k)[0], entity_id(k)))
                     if len(candidates) > 1 and self.extent(candidates[0]) == self.extent(candidates[1]):

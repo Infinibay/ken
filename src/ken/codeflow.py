@@ -200,16 +200,21 @@ def wiring(
         return {"ok": False, "error": "project_root required"}
     by_file = _symbols_by_file(conn)
     rows = []
+    q_norm = query.strip().lower() if query else ""
+    q_tokens = q_norm.split() if q_norm else []
     for _fid, fpath, lang in _code_files(conn):
         src = _read_bytes(project_root, fpath)
         for w in structure.extract_wiring(src, lang):
             if trigger_kind and w.kind != trigger_kind:
                 continue
-            if query and query.lower() not in (w.trigger + " " + w.decorator).lower():
-                continue
+            handler = _enclosing(by_file, fpath, w.line)
+            if q_norm:
+                haystack = f"{w.kind} {w.trigger} {w.decorator} {handler} {fpath}".lower()
+                if q_norm not in haystack and not all(tok in haystack for tok in q_tokens):
+                    continue
             rows.append({
                 "kind": w.kind, "trigger": w.trigger, "decorator": w.decorator,
-                "handler_qualname": _enclosing(by_file, fpath, w.line),
+                "handler_qualname": handler,
                 "file": fpath, "line": w.line,
             })
     rows.sort(key=lambda r: (r["kind"], r["file"], r["line"]))

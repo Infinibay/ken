@@ -37,17 +37,22 @@ class SkillChanges:
 
 
 def skill_destinations(
-    *, claude: bool, codex: bool, opencode: bool, deepseek: bool = False
+    *,
+    claude: bool,
+    codex: bool,
+    opencode: bool,
+    deepseek: bool = False,
+    antigravity: bool = False,
 ) -> tuple[str, ...]:
     """OpenCode also reads Claude and shared agent skills; avoid a third copy."""
     destinations = []
     if claude:
         destinations.append(".claude/skills")
-    if codex:
+    if codex or antigravity:
         destinations.append(".agents/skills")
     if opencode and not destinations:
         destinations.append(".opencode/skills")
-    if deepseek and not codex:
+    if deepseek and not (codex or antigravity):
         destinations.append(".dsh/skills")
     return tuple(destinations)
 
@@ -59,11 +64,16 @@ def install_skills(
     codex: bool = False,
     opencode: bool = False,
     deepseek: bool = False,
+    antigravity: bool = False,
 ) -> SkillChanges:
     """Install or update selected hosts' skills, preserving entire edited bundles."""
     result = SkillChanges()
     destinations = skill_destinations(
-        claude=claude, codex=codex, opencode=opencode, deepseek=deepseek
+        claude=claude,
+        codex=codex,
+        opencode=opencode,
+        deepseek=deepseek,
+        antigravity=antigravity,
     )
     if not destinations:
         return result

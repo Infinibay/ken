@@ -53,61 +53,115 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
         raise ValueError("view and immutable model revision required")
     if texts.keys() != vectors.keys():
         raise ValueError("embedding text/vector ids differ")
-    prepared: list[tuple[int, str, np.ndarray]] = []
-    dimension = None
-    for pid, vector in vectors.items():
-        array = np.asarray(vector, dtype=np.float32)
-        if array.ndim != 1 or not array.size or not np.isfinite(array).all():
+    pids = list(vectors.keys())
+    dimension: int | None = None
+    prepared_hashes: list[str] = []
+    unique_artifacts: dict[str, bytes] = {}
+    if pids:
+        arrays: list[np.ndarray] = []
+        for pid in pids:
+            array = np.asarray(vectors[pid], dtype=np.float32)
+            if array.ndim != 1 or not array.size:
+                raise ValueError("embedding must be a finite, nonempty vector")
+            if dimension is not None and array.size != dimension:
+                raise ValueError("mixed embedding dimensions")
+            dimension = int(array.size)
+            arrays.append(array)
+        matrix = np.stack(arrays, axis=0)
+        if not np.isfinite(matrix).all():
             raise ValueError("embedding must be a finite, nonempty vector")
-        norm = float(np.linalg.norm(array))
-        if norm <= 0:
+        norms = np.linalg.norm(matrix, axis=1)
+        if not np.all(norms > 0):
             raise ValueError("embedding must have a positive norm")
-        if dimension is not None and array.size != dimension:
-            raise ValueError("mixed embedding dimensions")
-        dimension = array.size
-        if not conn.execute("SELECT 1 FROM ci_passages WHERE id=?", (pid,)).fetchone():
+        matrix = matrix / norms[:, None]
+        hash_cache: dict[str, str] = {}
+        for idx, pid in enumerate(pids):
+            text = texts[pid]
+            digest = hash_cache.get(text)
+            if digest is None:
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                hash_cache[text] = digest
+            prepared_hashes.append(digest)
+            if digest not in unique_artifacts:
+                unique_artifacts[digest] = matrix[idx].tobytes()
+    for start in range(0, len(pids), 500):
+        batch = pids[start : start + 500]
+        found = conn.execute(
+            "SELECT COUNT(*) FROM ci_passages WHERE id IN (" + ",".join("?" for _ in batch) + ")",
+            batch,
+        ).fetchone()[0]
+        if found != len(batch):
             raise IndexVersionError("source changed while encoding; reindex the retrieval profile")
-        prepared.append((pid, hashlib.sha256(texts[pid].encode()).hexdigest(), array / norm))
-    prior = conn.execute(
-        "SELECT DISTINCT dimension FROM ci_retrieval_embeddings WHERE view=? AND model_revision=?",
-        (view, model_revision),
-    ).fetchall()
-    if dimension is not None and any(r[0] != dimension for r in prior):
-        raise IndexVersionError("model dimension changed; reindex with an immutable revision")
-    for pid, text_hash, array in prepared:
+    if dimension is not None and (
         conn.execute(
+            "SELECT 1 FROM ci_retrieval_embeddings "
+            "WHERE view=? AND model_revision=? AND dimension < ? LIMIT 1",
+            (view, model_revision, dimension),
+        ).fetchone() is not None
+        or conn.execute(
+            "SELECT 1 FROM ci_retrieval_embeddings "
+            "WHERE view=? AND model_revision=? AND dimension > ? LIMIT 1",
+            (view, model_revision, dimension),
+        ).fetchone() is not None
+    ):
+        raise IndexVersionError("model dimension changed; reindex with an immutable revision")
+    if unique_artifacts:
+        conn.executemany(
             "INSERT INTO ci_retrieval_embeddings(view,model_revision,text_hash,dimension,embedding) "
             "VALUES (?,?,?,?,?) ON CONFLICT(view,model_revision,text_hash) DO NOTHING",
-            (view, model_revision, text_hash, int(array.size), array.tobytes()),
+            [
+                (view, model_revision, text_hash, int(dimension), blob)
+                for text_hash, blob in unique_artifacts.items()
+            ],
         )
-        artifact = conn.execute(
-            "SELECT id FROM ci_retrieval_embeddings WHERE view=? AND model_revision=? AND text_hash=?",
-            (view, model_revision, text_hash),
-        ).fetchone()[0]
-        conn.execute(
+        hashes = list(unique_artifacts)
+        artifact_ids: dict[str, int] = {}
+        for start in range(0, len(hashes), 500):
+            batch = hashes[start : start + 500]
+            rows = conn.execute(
+                "SELECT text_hash, id FROM ci_retrieval_embeddings "
+                "WHERE view=? AND model_revision=? AND text_hash IN ("
+                + ",".join("?" for _ in batch)
+                + ")",
+                (view, model_revision, *batch),
+            )
+            for text_hash, artifact_id in rows:
+                artifact_ids[text_hash] = int(artifact_id)
+        conn.executemany(
             "INSERT INTO ci_passage_vectors(passage_id,view,embedding_id) VALUES (?,?,?) "
             "ON CONFLICT(passage_id,view) DO UPDATE SET embedding_id=excluded.embedding_id",
-            (pid, view, artifact),
+            [(pid, view, artifact_ids[text_hash]) for pid, text_hash in zip(pids, prepared_hashes, strict=True)],
         )
-    if prepared:
+    if pids:
         conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_generation','1') "
                      "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
 
 
 def load_vectors(conn: sqlite3.Connection, view: str, model_revision: str) -> VectorView:
-    rows = conn.execute(
-        "SELECT v.passage_id,e.* FROM ci_passage_vectors v "
+    cur = conn.cursor()
+    cur.row_factory = None
+    rows = cur.execute(
+        "SELECT v.passage_id, e.model_revision, e.dimension, e.embedding "
+        "FROM ci_passage_vectors v "
         "JOIN ci_retrieval_embeddings e ON e.id=v.embedding_id WHERE v.view=? "
-        "ORDER BY v.passage_id", (view,),
+        "ORDER BY v.passage_id",
+        (view,),
     ).fetchall()
-    if any(row["model_revision"] != model_revision for row in rows):
+    if any(row[1] != model_revision for row in rows):
         raise IndexVersionError(f"{view} model revision mismatch; reindex the retrieval profile")
-    ids = tuple(int(row["passage_id"]) for row in rows)
+    ids = tuple(int(row[0]) for row in rows)
     if rows:
-        if len({row["dimension"] for row in rows}) != 1:
+        dim = int(rows[0][2])
+        if any(int(row[2]) != dim for row in rows):
             raise IndexVersionError("mixed vector dimensions; reindex the retrieval profile")
-        matrix = np.stack([np.frombuffer(row["embedding"], dtype=np.float32) for row in rows])
-        if matrix.shape[1] != rows[0]["dimension"] or not np.isfinite(matrix).all():
+        expected_bytes = dim * 4
+        matrix = np.empty((len(rows), dim), dtype=np.float32)
+        for i, row in enumerate(rows):
+            blob = row[3]
+            if len(blob) != expected_bytes:
+                raise IndexVersionError("invalid embedding bytes; reindex the retrieval profile")
+            matrix[i] = np.frombuffer(blob, dtype=np.float32)
+        if not np.isfinite(matrix).all():
             raise IndexVersionError("invalid embedding bytes; reindex the retrieval profile")
     else:
         matrix = np.empty((0, 0), dtype=np.float32)

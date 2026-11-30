@@ -167,3 +167,13 @@ def test_scoped_walk_rejects_escape_and_resolves_internal_target(tmp_path):
     assert list(iter_files(tmp_path, path="alias")) == [Path("pkg/a.py")]
     with pytest.raises(ValueError, match="escapes project"):
         list(iter_files(tmp_path, path=".."))
+
+
+def test_iter_files_skips_vendor_lockfiles_and_binaries(tmp_path):
+    _touch(tmp_path / "src" / "main.rs")
+    _touch(tmp_path / "vendor" / "dep" / "lib.rs")
+    _touch(tmp_path / "third_party" / "ext" / "code.c")
+    _touch(tmp_path / "Cargo.lock")
+    _touch(tmp_path / "assets" / "logo.png")
+    rels = {p.as_posix() for p in iter_files(tmp_path)}
+    assert rels == {"src/main.rs"}

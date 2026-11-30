@@ -70,6 +70,11 @@ def prepare(data: dict[str, Any], root: Path | None) -> dict[str, Any]:
     if specs and root is None:
         raise ValueError("a project root is required to capture dependencies")
     dependencies = capture(specs, root) if root is not None else []
+    if root is not None and clean_evidence:
+        fp = Fingerprints(root)
+        resolved_root = root.expanduser().resolve()
+        for entry in clean_evidence:
+            entry["path"] = fp.path(entry["path"]).relative_to(resolved_root).as_posix()
     result = {
         "version": 1,
         "kind": kind,

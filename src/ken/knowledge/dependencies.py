@@ -26,7 +26,7 @@ class Fingerprints:
     max_files: int = 256
     max_bytes: int = 16 * 1024 * 1024
     max_entries: int = 10000
-    seconds: float = 0.2
+    seconds: float = 1.0
     _files: int = 0
     _bytes: int = 0
     _entries: int = 0
@@ -36,7 +36,13 @@ class Fingerprints:
     def __post_init__(self) -> None:
         # macOS temporary roots commonly arrive through /var -> /private/var.
         # Resolve the workspace once; only links *inside* it are dependencies.
-        self.root = self.root.resolve()
+        self.root = self.root.expanduser().resolve()
+
+    def _display_path(self, path: Path) -> str:
+        try:
+            return path.relative_to(self.root).as_posix()
+        except ValueError:
+            return str(path)
 
     def _check_time(self) -> None:
         if time.monotonic() - self._started > self.seconds:
@@ -45,22 +51,47 @@ class Fingerprints:
     def path(self, value: str) -> Path:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("dependency path must be nonempty")
-        if ".." in Path(value).parts:
-            raise ValueError("dependency paths cannot traverse parent directories")
-        candidate = self.root / value
-        root = self.root.resolve()
-        try:
-            candidate.resolve().relative_to(root)
-            # Do not silently change a recorded path into its symlink target.
-            relative = candidate.absolute().relative_to(root)
-        except ValueError as exc:
-            raise ValueError("dependencies must stay inside the project") from exc
+        raw = value.strip()
+        if ".." in Path(raw).parts:
+            raise ValueError(
+                f"dependency path cannot traverse parent directories: {raw}"
+            )
+        root = self.root
+        supplied = Path(raw).expanduser()
+        if supplied.is_absolute():
+            resolved = supplied.resolve()
+            try:
+                resolved_rel = resolved.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"path outside workspace root: {raw} (workspace root: {root})"
+                ) from exc
+            try:
+                # Preserve exact path components when rooted at self.root so
+                # internal symlinks are caught below; fall back to resolved_rel
+                # for workspace-level aliases (e.g. /var -> /private/var).
+                relative = supplied.relative_to(root)
+            except ValueError:
+                relative = resolved_rel
+        else:
+            candidate = root / supplied
+            resolved = candidate.resolve()
+            try:
+                resolved.relative_to(root)
+                # Do not silently change a recorded path into its symlink target.
+                relative = candidate.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"path outside workspace root: {raw} (workspace root: {root})"
+                ) from exc
         current = root
         for part in relative.parts:
             current /= part
             if current.is_symlink():
-                raise Unavailable("symlink dependencies are not supported")
-        return candidate.resolve()
+                raise Unavailable(
+                    f"symlink dependency is not supported: {raw} (resolved against {root})"
+                )
+        return resolved
 
     def snapshot(self, spec: dict[str, Any]) -> dict[str, str]:
         if not isinstance(spec, dict) or set(spec) - {
@@ -73,8 +104,10 @@ class Fingerprints:
         kind = spec.get("kind", "file")
         if not isinstance(kind, str) or kind not in {"file", "tree"}:
             raise ValueError("dependency kind must be file or tree")
-        path = self.path(spec.get("path", ""))
-        clean = {"kind": kind, "path": path.relative_to(self.root.resolve()).as_posix()}
+        raw_path = spec.get("path", "")
+        path = self.path(raw_path)
+        label = raw_path.strip()
+        clean = {"kind": kind, "path": path.relative_to(self.root).as_posix()}
         if kind == "tree":
             pattern = spec.get("pattern", "*")
             if not isinstance(pattern, str) or not pattern or len(pattern) > 256:
@@ -86,19 +119,34 @@ class Fingerprints:
         if key not in self._cache:
             self._check_time()
             self._cache[key] = (
-                self._tree(path, clean["pattern"])
+                self._tree(path, clean["pattern"], label=label)
                 if kind == "tree"
-                else self._file(path)
+                else self._file(path, label=label)
             )
         return clean | {"sha256": self._cache[key]}
 
-    def _file(self, path: Path) -> str:
+    def _file(self, path: Path, *, label: str | None = None) -> str:
         self._check_time()
         if self._files >= self.max_files:
             raise Unavailable("dependency file budget exhausted")
         self._files += 1
-        if not path.is_file() or path.is_symlink():
-            raise Unavailable("dependency file missing or unsupported")
+        display = label or self._display_path(path)
+        if path.is_symlink():
+            raise Unavailable(
+                f"symlink dependency is not supported: {display} (resolved against {self.root})"
+            )
+        if not path.exists():
+            raise Unavailable(
+                f"evidence path not found: {display} (resolved against {self.root})"
+            )
+        if path.is_dir():
+            raise Unavailable(
+                f"dependency path is a directory, not a file: {display} (resolved against {self.root})"
+            )
+        if not path.is_file():
+            raise Unavailable(
+                f"unsupported dependency file type: {display} (resolved against {self.root})"
+            )
         # Read a bounded number of bytes even if the file grows after stat().
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
@@ -117,9 +165,16 @@ class Fingerprints:
         self._check_time()
         return sha256(data).hexdigest()
 
-    def _tree(self, path: Path, pattern: str) -> str:
+    def _tree(self, path: Path, pattern: str, *, label: str | None = None) -> str:
+        display = label or self._display_path(path)
+        if not path.exists():
+            raise Unavailable(
+                f"dependency directory not found: {display} (resolved against {self.root})"
+            )
         if not path.is_dir():
-            raise Unavailable("dependency directory missing")
+            raise Unavailable(
+                f"dependency path is not a directory: {display} (resolved against {self.root})"
+            )
         entries: list[tuple[str, str]] = []
         directories: list[tuple[Path, int]] = []
 
