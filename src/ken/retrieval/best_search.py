@@ -100,7 +100,11 @@ def _projection(conn: sqlite3.Connection, root: Path, resources: SearchResources
     if _projection_current(conn):
         return
     profile = potion_profile()
-    encoder = words if words is not None else resources.words
+    if words is not None:
+        encoder = words
+    else:
+        assert resources is not None
+        encoder = resources.words
     encoders = {'identity': encoder, 'behavior': encoder}
     if _passages_current_on_disk(conn, root, profile):
         index_embeddings(conn, profile, encoders=encoders)

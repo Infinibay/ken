@@ -1032,13 +1032,13 @@ class ContextEncoder:
         out: list[np.ndarray] = []
         used: set[int] = set()
         for slot in slots:
-            vec = unique_vectors[slot]
-            assert vec is not None
+            slot_vec = unique_vectors[slot]
+            assert slot_vec is not None
             if slot in used:
-                out.append(vec.copy())
+                out.append(slot_vec.copy())
             else:
                 used.add(slot)
-                out.append(vec)
+                out.append(slot_vec)
         return out
 
 

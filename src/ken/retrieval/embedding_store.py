@@ -143,6 +143,7 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
     ):
         raise IndexVersionError("model dimension changed; reindex with an immutable revision")
     if unique_artifacts:
+        assert dimension is not None
         # Sort by text_hash so UNIQUE(view, model_revision, text_hash) appends at the right
         # edge of its B-tree instead of triggering tens of thousands of random page splits.
         artifact_rows = [
@@ -180,13 +181,13 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
         if len(artifact_ids) < len(unique_artifacts):
             missing_hashes = [h for h in unique_artifacts if h not in artifact_ids]
             for start in range(0, len(missing_hashes), 1000):
-                batch = missing_hashes[start : start + 1000]
+                hash_batch = missing_hashes[start : start + 1000]
                 rows = cur.execute(
                     "SELECT text_hash, id FROM ci_retrieval_embeddings "
                     "WHERE view=? AND model_revision=? AND text_hash IN ("
-                    + ",".join("?" for _ in batch)
+                    + ",".join("?" for _ in hash_batch)
                     + ")",
-                    (view, model_revision, *batch),
+                    (view, model_revision, *hash_batch),
                 )
                 for text_hash, artifact_id in rows:
                     artifact_ids[text_hash] = int(artifact_id)
