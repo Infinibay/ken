@@ -154,6 +154,7 @@ class LazySourceViewSnapshot:
         self._resolve_vectors = resolve_vectors
         self._owner_texts: dict[EntityKey, dict[str, str]] = {}
         self._vectors: dict[str, np.ndarray] = dict(preloaded_vectors) if preloaded_vectors else {}
+        self._max_view_candidates = 64
 
     @property
     def dimension(self) -> int:
@@ -163,13 +164,35 @@ class LazySourceViewSnapshot:
                expanded: np.ndarray) -> None:
         if not candidates:
             return
+        n = len(candidates)
+        if n <= self._max_view_candidates:
+            active_set = set(range(n))
+        else:
+            # Score views on top candidates by contextual full cosine + exact + top-16 RRF
+            # so first-query latency stays bounded (~1s) instead of encoding 600-1200 views.
+            by_code = sorted(
+                range(n),
+                key=lambda i: -candidates[i].signals.get('cosine_code', float('-inf')),
+            )
+            active_set = {
+                i for i, c in enumerate(candidates) if c.signals.get('exact')
+            }
+            for i in range(min(16, n)):
+                active_set.add(i)
+            for i in by_code:
+                if len(active_set) >= self._max_view_candidates:
+                    break
+                active_set.add(i)
+
         needed_texts: list[str] = []
         seen_missing: set[str] = set()
-        per_view: dict[str, list[str]] = {name: [] for name in SOURCE_VIEW_NAMES}
-        for candidate in candidates:
+        per_view: dict[str, list[tuple[int, str]]] = {name: [] for name in SOURCE_VIEW_NAMES}
+        for idx, candidate in enumerate(candidates):
             entity = candidate.entity
             if entity not in self._owner_set:
                 raise KeyError(entity)
+            if idx not in active_set:
+                continue
             views = self._owner_texts.get(entity)
             if views is None:
                 raw = self._texts_for(entity)
@@ -179,7 +202,7 @@ class LazySourceViewSnapshot:
                 self._owner_texts[entity] = views
             for name in SOURCE_VIEW_NAMES:
                 text = views[name]
-                per_view[name].append(text)
+                per_view[name].append((idx, text))
                 if text not in self._vectors and text not in seen_missing:
                     seen_missing.add(text)
                     needed_texts.append(text)
@@ -194,9 +217,17 @@ class LazySourceViewSnapshot:
                 vec.setflags(write=False)
                 self._vectors[text] = vec
         for name in SOURCE_VIEW_NAMES:
-            vectors = np.stack([self._vectors[text] for text in per_view[name]])
+            entries = per_view[name]
+            vectors = np.stack([self._vectors[text] for _, text in entries])
             a = vectors @ original
             b = a if expanded is original else vectors @ expanded
-            for candidate, x, y in zip(candidates, a, b, strict=True):
-                candidate.signals.update({f'cosine_view_{name}_original': float(x),
-                                          f'cosine_view_{name}_expanded': float(y)})
+            min_a = float(np.min(a)) - 0.05
+            min_b = float(np.min(b)) - 0.05
+            for (idx, _), x, y in zip(entries, a, b, strict=True):
+                candidates[idx].signals.update({f'cosine_view_{name}_original': float(x),
+                                                f'cosine_view_{name}_expanded': float(y)})
+            if len(active_set) < n:
+                for idx, candidate in enumerate(candidates):
+                    if idx not in active_set:
+                        candidate.signals.update({f'cosine_view_{name}_original': min_a,
+                                                  f'cosine_view_{name}_expanded': min_b})

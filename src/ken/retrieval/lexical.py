@@ -78,6 +78,80 @@ def _corpus_stats(conn: sqlite3.Connection, generation: int, own_changes: int):
     return documents, averages
 
 
+@lru_cache(maxsize=4)
+def _postings_sources(conn: sqlite3.Connection, generation: int, own_changes: int) -> tuple[bool, bool]:
+    """Detect whether compact postings, legacy passage terms, or both are present."""
+    has_compact = conn.execute('SELECT 1 FROM ci_term_postings LIMIT 1').fetchone() is not None
+    has_legacy = conn.execute('SELECT 1 FROM ci_passage_terms LIMIT 1').fetchone() is not None
+    return has_compact, has_legacy
+
+
+def _fetch_compact_posting_rows(
+    conn: sqlite3.Connection,
+    terms: Sequence[str],
+) -> list[tuple[int, str, str, int, int, int, int | None]]:
+    """Decode compact ``ci_term_postings`` blobs and join live passage metadata."""
+    from ken.retrieval.storage import POSTING_FIELDS
+
+    placeholders = ','.join('?' for _ in terms)
+    cur = conn.cursor()
+    cur.row_factory = None
+    blobs = cur.execute(
+        'SELECT term, postings FROM ci_term_postings WHERE term IN (' + placeholders + ')',
+        terms,
+    ).fetchall()
+    if not blobs:
+        return []
+    term_arrays: list[tuple[str, np.ndarray]] = []
+    pid_chunks: list[np.ndarray] = []
+    for term, raw in blobs:
+        arr = np.frombuffer(raw, dtype='<u4').reshape(-1, 2)
+        if arr.size:
+            term_arrays.append((term, arr))
+            pid_chunks.append(arr[:, 0])
+    if not pid_chunks:
+        return []
+    unique_pids = np.unique(np.concatenate(pid_chunks)).tolist()
+
+    # Join against live ci_passages (AUTOINCREMENT ids are never reused, so any
+    # dead passage_id from an earlier bulk segment is absent here and dropped).
+    live_meta: dict[int, tuple[int, int | None]] = {}
+    lengths: dict[tuple[int, int], int] = {}
+    field_to_id = {name: i for i, name in enumerate(POSTING_FIELDS)}
+    for start in range(0, len(unique_pids), 900):
+        batch = unique_pids[start : start + 900]
+        ph = ','.join('?' for _ in batch)
+        for pid, fid, sid in cur.execute(
+            f'SELECT id, file_id, symbol_id FROM ci_passages WHERE id IN ({ph})',
+            batch,
+        ):
+            live_meta[int(pid)] = (int(fid), None if sid is None else int(sid))
+        for pid, field_name, length in cur.execute(
+            f'SELECT passage_id, field, length FROM ci_passage_lengths WHERE passage_id IN ({ph})',
+            batch,
+        ):
+            lengths[(int(pid), field_to_id[field_name])] = int(length)
+    if not live_meta:
+        return []
+
+    rows: list[tuple[int, str, str, int, int, int, int | None]] = []
+    id_to_field = POSTING_FIELDS
+    for term, arr in term_arrays:
+        pids = arr[:, 0].tolist()
+        packed = arr[:, 1].tolist()
+        for pid, val in zip(pids, packed, strict=True):
+            meta = live_meta.get(pid)
+            if meta is None:
+                continue
+            fid = val & 7
+            tf = val >> 3
+            length = lengths.get((pid, fid))
+            if length is None:
+                continue
+            rows.append((pid, id_to_field[fid], term, tf, length, meta[0], meta[1]))
+    return rows
+
+
 def lexical_candidates(conn: sqlite3.Connection, request: SearchRequest,
                        limit: int = 100) -> list[Candidate]:
     with retrieval_snapshot(conn) as snapshot:
@@ -89,14 +163,24 @@ def _lexical_candidates(conn: sqlite3.Connection, request: SearchRequest,
     terms = list(dict.fromkeys(code_tokens(request.query)))[:128]
     if not terms:
         return []
-    placeholders = ','.join('?' for _ in terms)
-    cursor = conn.cursor()
-    cursor.row_factory = None
-    rows = cursor.execute(
-        'SELECT t.passage_id,t.field,t.term,t.tf,l.length,p.file_id,p.symbol_id '
-        'FROM ci_passage_terms t JOIN ci_passages p ON p.id=t.passage_id '
-        'JOIN ci_passage_lengths l ON l.passage_id=t.passage_id AND l.field=t.field '
-        'WHERE t.term IN ('+placeholders+')', terms).fetchall()
+    has_compact, has_legacy = _postings_sources(conn, generation, conn.total_changes)
+    rows: list[tuple] = []
+    if has_compact:
+        rows.extend(_fetch_compact_posting_rows(conn, terms))
+    if has_legacy:
+        placeholders = ','.join('?' for _ in terms)
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        legacy_rows = cursor.execute(
+            'SELECT t.passage_id,t.field,t.term,t.tf,l.length,p.file_id,p.symbol_id '
+            'FROM ci_passage_terms t JOIN ci_passages p ON p.id=t.passage_id '
+            'JOIN ci_passage_lengths l ON l.passage_id=t.passage_id AND l.field=t.field '
+            'WHERE t.term IN ('+placeholders+')', terms).fetchall()
+        if rows and legacy_rows:
+            seen = {(r[0], r[1], r[2]) for r in rows}
+            rows.extend(r for r in legacy_rows if (r[0], r[1], r[2]) not in seen)
+        else:
+            rows.extend(legacy_rows)
     if not rows:
         return []
     documents, averages = _corpus_stats(conn, generation, conn.total_changes)

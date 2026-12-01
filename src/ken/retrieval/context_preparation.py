@@ -168,8 +168,11 @@ def _path_priority(path: str) -> int:
     return 1
 
 
+_ON_DEMAND_CASCADE_LIMIT = 48
+
+
 class _OnDemandContextualScores:
-    """Fallback contextual scorer used while full-repo background encoding is still running."""
+    """Two-stage on-demand contextual scorer: exact CodeRankEmbed on top-K, cached in SQLite."""
 
     def __init__(
         self,
@@ -177,24 +180,57 @@ class _OnDemandContextualScores:
         directory: Path,
         encoder: ContextEncoder,
         query_vectors: tuple[np.ndarray, np.ndarray],
+        *,
+        max_candidates: int = _ON_DEMAND_CASCADE_LIMIT,
+        selector: Callable[[list[Any], int], list[int]] | None = None,
     ) -> None:
         self._catalog = catalog
         self._directory = directory
         self._encoder = encoder
         self._query_vectors = query_vectors
+        self._max_candidates = max(1, int(max_candidates))
+        self._selector = selector
 
     def propose(self, owners: Any, *, limit: int) -> list[Any]:
         # Static-600 (Potion-16M + BM25F + Exact, original + expanded) already covers
-        # ~99-100% of top contextual proposals while the full snapshot builds in background.
+        # ~99-100% of top contextual proposals while avoiding multi-minute upfront encoding.
         return []
 
     def enrich(self, candidates: list[Any]) -> None:
         if not candidates:
             return
+        n = len(candidates)
+        if n <= self._max_candidates:
+            selected_indices = list(range(n))
+        elif self._selector is not None:
+            ranked = self._selector(candidates, self._max_candidates)
+            # Always keep exact hits and top-8 static RRF proposals alongside the static-forest shortlist.
+            picked: list[int] = []
+            seen_idx: set[int] = set()
+            for idx, cand in enumerate(candidates):
+                if cand.signals.get('exact'):
+                    seen_idx.add(idx)
+                    picked.append(idx)
+            for idx in ranked:
+                if len(picked) >= self._max_candidates:
+                    break
+                if 0 <= idx < n and idx not in seen_idx:
+                    seen_idx.add(idx)
+                    picked.append(idx)
+            for idx in range(min(8, n)):
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    picked.append(idx)
+            selected_indices = picked
+        else:
+            selected_indices = list(range(self._max_candidates))
+
         needed: list[str] = []
         seen: set[str] = set()
-        per_candidate: list[tuple[str, str, str]] = []
-        for candidate in candidates:
+        scored_items: list[tuple[Any, tuple[str, str, str]]] = []
+        selected_set = set(selected_indices)
+        for idx in selected_indices:
+            candidate = candidates[idx]
             entity = candidate.entity
             passages = self._catalog.owners.get(entity)
             if not passages:
@@ -204,14 +240,19 @@ class _OnDemandContextualScores:
             views = owner_view_texts_from_fields(entity.path, fields)
             contract_t = views['contract']
             impl_t = views['implementation']
-            per_candidate.append((full_t, contract_t, impl_t))
+            scored_items.append((candidate, (full_t, contract_t, impl_t)))
             for t in (full_t, contract_t, impl_t):
                 if t not in seen:
                     seen.add(t)
                     needed.append(t)
         resolved = _resolve_vectors_from_cache(self._directory, self._encoder, needed)
         orig_q, exp_q = self._query_vectors
-        for candidate, (full_t, contract_t, impl_t) in zip(candidates, per_candidate, strict=True):
+        mins = {
+            'fa': float('inf'), 'fb': float('inf'),
+            'ca': float('inf'), 'cb': float('inf'),
+            'ia': float('inf'), 'ib': float('inf'),
+        }
+        for candidate, (full_t, contract_t, impl_t) in scored_items:
             vf = resolved[full_t]
             vc = resolved[contract_t]
             vi = resolved[impl_t]
@@ -221,6 +262,12 @@ class _OnDemandContextualScores:
             cb = ca if exp_q is orig_q else float(vc @ exp_q)
             ia = float(vi @ orig_q)
             ib = ia if exp_q is orig_q else float(vi @ exp_q)
+            if fa < mins['fa']: mins['fa'] = fa
+            if fb < mins['fb']: mins['fb'] = fb
+            if ca < mins['ca']: mins['ca'] = ca
+            if cb < mins['cb']: mins['cb'] = cb
+            if ia < mins['ia']: mins['ia'] = ia
+            if ib < mins['ib']: mins['ib'] = ib
             candidate.signals.update(
                 cosine_code_original=fa,
                 cosine_code_expanded=fb,
@@ -230,15 +277,43 @@ class _OnDemandContextualScores:
                 cosine_view_implementation_original=ia,
                 cosine_view_implementation_expanded=ib,
             )
+        if len(selected_set) < n:
+            floor = {
+                k: (v - 0.05 if np.isfinite(v) else 0.0)
+                for k, v in mins.items()
+            }
+            floor_code = max(floor['fa'], floor['fb'])
+            for idx, candidate in enumerate(candidates):
+                if idx in selected_set:
+                    continue
+                candidate.signals.update(
+                    cosine_code_original=floor['fa'],
+                    cosine_code_expanded=floor['fb'],
+                    cosine_code=floor_code,
+                    cosine_view_contract_original=floor['ca'],
+                    cosine_view_contract_expanded=floor['cb'],
+                    cosine_view_implementation_original=floor['ia'],
+                    cosine_view_implementation_expanded=floor['ib'],
+                )
 
 
 class OnDemandContextualRetriever:
-    """Serve search_best immediately during Phase 1 while full contextual indexing runs."""
+    """Serve search_best immediately on CPU using a fast two-stage contextual cascade."""
 
-    def __init__(self, encoder: ContextEncoder, catalog: SourceCatalog, directory: Path) -> None:
+    def __init__(
+        self,
+        encoder: ContextEncoder,
+        catalog: SourceCatalog,
+        directory: Path,
+        *,
+        max_candidates: int = _ON_DEMAND_CASCADE_LIMIT,
+        selector: Callable[[list[Any], int], list[int]] | None = None,
+    ) -> None:
         self.encoder = encoder
         self._catalog = catalog
         self._directory = Path(directory)
+        self._max_candidates = max_candidates
+        self._selector = selector
 
     def score(
         self,
@@ -258,7 +333,14 @@ class OnDemandContextualRetriever:
 
         orig_q = encode(query)
         exp_q = orig_q if expanded == query else encode(expanded)
-        return _OnDemandContextualScores(self._catalog, self._directory, self.encoder, (orig_q, exp_q))
+        return _OnDemandContextualScores(
+            self._catalog,
+            self._directory,
+            self.encoder,
+            (orig_q, exp_q),
+            max_candidates=self._max_candidates,
+            selector=self._selector,
+        )
 
 
 def prepare_context(catalog: SourceCatalog, generation: int, encoder: ContextEncoder,

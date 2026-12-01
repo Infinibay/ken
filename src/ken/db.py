@@ -110,6 +110,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_cr_findings_workspace "
         "ON cr_findings(workspace)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ci_term_postings ("
+        "  term TEXT NOT NULL, segment_id INTEGER NOT NULL, postings BLOB NOT NULL,"
+        "  PRIMARY KEY(term,segment_id)) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ci_file_posting_terms ("
+        "  file_id INTEGER PRIMARY KEY REFERENCES ci_files(id) ON DELETE CASCADE,"
+        "  terms_blob BLOB NOT NULL) WITHOUT ROWID"
+    )
     for table in ("ci_files", "ci_symbols", "ci_intent_sources"):
         # Partial + unique: the read path resolves scored slots back to rows
         # through this, and uniqueness is the invariant that would otherwise fail

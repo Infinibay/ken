@@ -157,7 +157,7 @@ def test_bulk_index_restores_terms_index_and_serves_lexical_queries(tmp_path):
         )
         rels.append(rel)
     (tmp_path / "mod_69.py").write_text(
-        "def special_needle_fn():\n    return 'UNIQUE_BULK_NEEDLE_TOKEN'\n",
+        "def special_target_fn():\n    return 'UNIQUE_BULK_NEEDLE_TOKEN'\n",
         encoding="utf-8",
     )
 
@@ -171,6 +171,141 @@ def test_bulk_index_restores_terms_index_and_serves_lexical_queries(tmp_path):
         ).fetchone()
         assert idx_row is not None
         hits = lexical_candidates(conn, SearchRequest("UNIQUE_BULK_NEEDLE_TOKEN"))
-        assert hits and hits[0].entity.qualname == "special_needle_fn"
+        assert hits and hits[0].entity.qualname == "special_target_fn"
+        assert conn.execute("SELECT COUNT(*) FROM ci_term_postings WHERE segment_id=0").fetchone()[0] > 0
+        assert conn.execute("SELECT COUNT(*) FROM ci_passage_terms").fetchone()[0] == 0
+
+        # Editing a file originally in bulk segment 0 must immediately hide its old terms
+        # via live-passage filtering and surface the new terms in its incremental segment.
+        (tmp_path / "mod_69.py").write_text(
+            "def special_target_fn():\n    return 'FRESH_ALPHA_MARKER'\n",
+            encoding="utf-8",
+        )
+        index_files(conn, tmp_path, [Path("mod_69.py")])
+        assert not lexical_candidates(conn, SearchRequest("UNIQUE_BULK_NEEDLE_TOKEN"))
+        updated = lexical_candidates(conn, SearchRequest("FRESH_ALPHA_MARKER"))
+        assert updated and updated[0].entity.qualname == "special_target_fn"
+
+        # Deleting the file removes its incremental segment and hides all hits.
+        from ken.indexer import delete_file
+
+        assert delete_file(conn, "mod_69.py") is True
+        assert not lexical_candidates(conn, SearchRequest("FRESH_ALPHA_MARKER"))
     finally:
         conn.close()
+
+
+def test_compact_postings_match_legacy_bm25f_scores_exactly(tmp_path):
+    from ken.retrieval.lexical import lexical_candidates
+    from ken.retrieval.model import SearchRequest
+    from ken.retrieval.storage import POSTING_FIELDS
+
+    (tmp_path / "a.py").write_text(
+        "def parse_token(stream):\n    '''Parse token from stream.'''\n    return stream.read()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.py").write_text(
+        "def emit_token(buf):\n    return buf + 'token'\n",
+        encoding="utf-8",
+    )
+    conn = connect(tmp_path / "index.db")
+    try:
+        init_schema(conn)
+        index_files(conn, tmp_path, [Path("a.py"), Path("b.py")])
+        compact_hits = lexical_candidates(conn, SearchRequest("parse token stream"))
+        assert len(compact_hits) == 2
+
+        # Convert compact postings into legacy ci_passage_terms and clear ci_term_postings
+        # to assert bit-exact BM25F parity between both storage paths.
+        with conn:
+            for term, raw in conn.execute("SELECT term, postings FROM ci_term_postings").fetchall():
+                arr = np.frombuffer(raw, dtype="<u4").reshape(-1, 2)
+                for pid, packed in arr.tolist():
+                    conn.execute(
+                        "INSERT INTO ci_passage_terms(passage_id,field,term,tf) VALUES (?,?,?,?)",
+                        (int(pid), POSTING_FIELDS[packed & 7], term, packed >> 3),
+                    )
+            conn.execute("DELETE FROM ci_term_postings")
+        legacy_hits = lexical_candidates(conn, SearchRequest("parse token stream"))
+        assert [(h.entity, round(h.signals["bm25f"], 12)) for h in compact_hits] == [
+            (h.entity, round(h.signals["bm25f"], 12)) for h in legacy_hits
+        ]
+    finally:
+        conn.close()
+
+
+def test_on_demand_contextual_cascade_scores_only_shortlist_and_separates_tail(tmp_path):
+    from ken.retrieval.context_preparation import OnDemandContextualRetriever
+    from ken.retrieval.model import Candidate, EntityKey, Passage, Span
+    from ken.retrieval.piece_catalog import SourceCatalog
+    from ken.retrieval.profile import EncoderSpec
+
+    encoded_batches: list[list[str]] = []
+
+    class FakeContextEncoder:
+        spec = EncoderSpec("fake/context", "b" * 40, "provided", dtype="float32")
+
+        def embed_query(self, text: str) -> np.ndarray:
+            v = np.zeros(768, dtype=np.float32)
+            v[0] = 1.0
+            return v
+
+        def embed_passages(self, texts: list[str]) -> list[np.ndarray]:
+            encoded_batches.append(list(texts))
+            out = []
+            for idx, _ in enumerate(texts):
+                v = np.zeros(768, dtype=np.float32)
+                v[0] = 0.8 + 0.01 * (idx % 5)
+                v[1] = float(np.sqrt(max(1e-6, 1.0 - v[0] ** 2)))
+                out.append(v)
+            return out
+
+    import hashlib
+
+    owners: dict[EntityKey, tuple[Passage, ...]] = {}
+    cands: list[Candidate] = []
+    for i in range(16):
+        rel = f"f{i}.py"
+        src = f"def fn_{i}():\n    return {i}\n"
+        (tmp_path / rel).write_text(src, encoding="utf-8")
+        src_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
+        key = EntityKey(rel, "function", f"fn_{i}")
+        p = Passage(
+            key,
+            Span(1, 2),
+            {
+                "identity": f"function fn_{i}",
+                "path": rel,
+                "signature": f"def fn_{i}():",
+                "body": f"def fn_{i}():\n    return {i}",
+                "documentation": f"doc {i}",
+            },
+            src_hash,
+            Span(1, 2),
+            "python",
+            "definition",
+            None,
+        )
+        owners[key] = (p,)
+        cands.append(Candidate(key, [p], {"rrf": 1.0 / (60 + i)}))
+
+    catalog = SourceCatalog(tmp_path, owners)
+    # Selector prefers indices 15, 14, 13 (reverse order); indices 8..12 stay in the unscored tail.
+    retriever = OnDemandContextualRetriever(
+        FakeContextEncoder(),  # type: ignore[arg-type]
+        catalog,
+        tmp_path / "ctx",
+        max_candidates=3,
+        selector=lambda cs, k: [15, 14, 13, 12, 11],
+    )
+    scores = retriever.score("q", "q", owners, generation=1, policy=None)
+    scores.enrich(cands)
+
+    assert encoded_batches
+    # 3 shortlisted + 8 RRF guard = 11 owners encoded, 5 tail owners skipped.
+    assert len(encoded_batches[0]) <= 11 * 3
+    scored_vals = [cands[i].signals["cosine_code"] for i in (15, 14, 13)]
+    tail_vals = [cands[i].signals["cosine_code"] for i in range(8, 13)]
+    assert min(scored_vals) > max(tail_vals)
+    assert all("cosine_code_original" in c.signals for c in cands)
+    assert all("cosine_view_contract_original" in c.signals for c in cands)

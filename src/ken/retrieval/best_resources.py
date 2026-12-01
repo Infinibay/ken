@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import resources
 
@@ -17,7 +18,6 @@ from ken.retrieval.piece_ranking import PieceReranker
 from ken.retrieval.profile import ContextualRetrieval, EvidenceRanking, RetrievalProfile, potion_profile
 from ken.retrieval.source_views import SOURCE_VIEW_PROJECTION
 from ken.retrieval.translation_preparation import default_query_expansion
-from dataclasses import replace
 
 
 @dataclass(frozen=True)
@@ -30,23 +30,8 @@ class SearchResources:
     profile: RetrievalProfile
 
 
-def load_rank_models() -> tuple[NumericRanker, NumericRanker]:
-    """Portable generic models; no validation-fold or repository-name selection."""
-    directory = resources.files('ken.retrieval').joinpath('data')
-    registry = json.loads(directory.joinpath('production-rank-models.json').read_text())
-    models = []
-    for role in ('native','piece'):
-        record = registry[role]
-        data = gzip.decompress(directory.joinpath(record['file']).read_bytes())
-        model = NumericRanker.from_dict(json.loads(data))
-        if model.fingerprint != record['fingerprint']:
-            raise ValueError('bundled production ranking model identity mismatch')
-        models.append(model)
-    return models[0], models[1]
-
-
-@lru_cache(maxsize=1)
-def default_resources() -> SearchResources:
+def default_static_words() -> RegisteredStaticEncoder:
+    """Return the pinned static Model2Vec encoder, reusing the embedder singleton."""
     from ken.embedder import POTION_MODEL, _singleton, _singleton_model
 
     assets = potion_assets()
@@ -58,7 +43,64 @@ def default_resources() -> SearchResources:
         static = _singleton
     else:
         static = Model2VecEmbedder(assets)
-    words = static.registered
+    return static.registered
+
+
+@lru_cache(maxsize=1)
+def _verified_native_fingerprint() -> str:
+    """Verify the bundled native ranker payload SHA-256 without parsing 2,560 JSON trees."""
+    directory = resources.files('ken.retrieval').joinpath('data')
+    registry = json.loads(directory.joinpath('production-rank-models.json').read_text())
+    record = registry['native']
+    raw = gzip.decompress(directory.joinpath(record['file']).read_bytes())
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != record['fingerprint']:
+        # Fall back to canonical parse in case of non-canonical formatting.
+        model = NumericRanker.from_dict(json.loads(raw))
+        if model.fingerprint != record['fingerprint']:
+            raise ValueError('bundled production ranking model identity mismatch')
+    return str(record['fingerprint'])
+
+
+def default_best_profile(words: RegisteredStaticEncoder, context: ContextEncoder) -> RetrievalProfile:
+    """Construct the pinned best-search profile without parsing the GBDT forests."""
+    expansion = default_query_expansion()
+    view_model = replace(context.model, document_projection=SOURCE_VIEW_PROJECTION).spec
+    return replace(
+        potion_profile(),
+        contextual=ContextualRetrieval(context.spec, view_model=view_model),
+        evidence=EvidenceRanking(
+            _verified_native_fingerprint(),
+            words.spec,
+            expansion.revision,
+            feature_version=3,
+            evidence_version=3,
+        ),
+    )
+
+
+def load_rank_models() -> tuple[NumericRanker, NumericRanker]:
+    """Portable generic models; no validation-fold or repository-name selection."""
+    directory = resources.files('ken.retrieval').joinpath('data')
+    registry = json.loads(directory.joinpath('production-rank-models.json').read_text())
+    models = []
+    for role in ('native', 'piece'):
+        record = registry[role]
+        data = gzip.decompress(directory.joinpath(record['file']).read_bytes())
+        raw_digest = hashlib.sha256(data).hexdigest()
+        model = NumericRanker.from_dict(json.loads(data))
+        if raw_digest == record['fingerprint']:
+            # Canonical bytes already match the expected SHA-256; avoid re-serializing all trees.
+            model.__dict__['fingerprint'] = raw_digest
+        elif model.fingerprint != record['fingerprint']:
+            raise ValueError('bundled production ranking model identity mismatch')
+        models.append(model)
+    return models[0], models[1]
+
+
+@lru_cache(maxsize=1)
+def default_resources() -> SearchResources:
+    words = default_static_words()
     context = ContextEncoder(code_context_model())
     native, piece = load_rank_models()
     expansion = default_query_expansion()

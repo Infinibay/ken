@@ -170,9 +170,9 @@ def _parse_job(job: tuple[str, str, bytes]):
         return None
 
 
-def _parse_and_prepare_job(job: tuple[str, str, bytes, int | None]):
+def _parse_and_prepare_job(job: tuple[str, str, bytes, int | None, bool]):
     """Parse one file and optionally extract/prepare lexical passages in a worker process."""
-    language, rel_posix, data, lexical_max_tokens = job
+    language, rel_posix, data, lexical_max_tokens, include_passages = job
     parsed = _parse_job((language, rel_posix, data))
     if parsed is None:
         return None
@@ -195,16 +195,16 @@ def _parse_and_prepare_job(job: tuple[str, str, bytes, int | None]):
         policy=PassagePolicy(max_tokens=lexical_max_tokens),
     )
     prepared = prepare_passage_records(passages)
-    return (parsed, source_sha256, passages, prepared)
+    return (parsed, source_sha256, passages if include_passages else None, prepared)
 
 
-def _plain_prepare_job(job: tuple[str, bytes, int]):
+def _plain_prepare_job(job: tuple[str, bytes, int, bool]):
     """Extract and pre-tokenize passages for a plain-text file in a worker process."""
     from ken.parsers.types import ParsedFile
     from ken.retrieval.passages import PassagePolicy, extract_passages
     from ken.retrieval.storage import prepare_passage_records
 
-    rel_posix, data, lexical_max_tokens = job
+    rel_posix, data, lexical_max_tokens, include_passages = job
     intent_texts = _plain_text_intents(rel_posix, data)
     source_sha256 = hashlib.sha256(data).hexdigest()
     passages = extract_passages(
@@ -212,7 +212,7 @@ def _plain_prepare_job(job: tuple[str, bytes, int]):
         policy=PassagePolicy(max_tokens=lexical_max_tokens),
     )
     prepared = prepare_passage_records(passages)
-    return (intent_texts, source_sha256, passages, prepared)
+    return (intent_texts, source_sha256, passages if include_passages else None, prepared)
 
 
 def _worker_count(n_files: int) -> int:
@@ -234,7 +234,7 @@ def _worker_count(n_files: int) -> int:
     if cpus < 2:
         return 0
     # Workers handle parsing, passage extraction, JSON encoding, and lexical tokenization.
-    return min(12, cpus - 1, max(2, n_files // 32))
+    return min(24, cpus - 1, max(2, n_files // 32))
 
 
 @dataclass
@@ -339,7 +339,7 @@ def index_files(
     stores = _open_stores(conn, project_root, embedder)
     cached_states = _preload_file_states(conn) if todo else {}
     now_ns = time.time_ns()
-    deferred_terms_index = False
+    postings_acc: dict[str, object] | None = None
     disabled_fks_for_bulk = False
     tuned_bulk_pragmas = False
     if len(todo) >= _PARALLEL_MIN_FILES and not conn.in_transaction:
@@ -348,31 +348,64 @@ def index_files(
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA threads = 8")
             tuned_bulk_pragmas = True
-            if conn.execute("SELECT 1 FROM ci_passage_terms LIMIT 1").fetchone() is None:
-                conn.execute("DROP INDEX IF EXISTS idx_ci_passage_terms_term")
-                deferred_terms_index = True
+            empty_postings = (
+                conn.execute("SELECT 1 FROM ci_term_postings LIMIT 1").fetchone() is None
+                and conn.execute("SELECT 1 FROM ci_passage_terms LIMIT 1").fetchone() is None
+            )
+            if empty_postings:
+                postings_acc = {}
                 # Every file_id/symbol_id/passage_id inserted on this bulk initial load
                 # comes directly from INSERT ... RETURNING id within the same transaction,
-                # so skipping 3M+ per-row FK probes is exact and restored in finally:.
+                # so skipping per-row FK probes is exact and restored in finally:.
                 fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
                 if fk_row and int(fk_row[0]) == 1:
                     conn.execute("PRAGMA foreign_keys = OFF")
                     disabled_fks_for_bulk = True
         except sqlite3.OperationalError:
             pass
+    chunk_files = 256 if len(todo) >= 512 else _EMBED_CHUNK_FILES
+    chunks = [todo[start : start + chunk_files] for start in range(0, len(todo), chunk_files)]
+    use_pipeline = pool is not None and len(chunks) > 1 and projection is None
     try:
-        for start in range(0, len(todo), _EMBED_CHUNK_FILES):
-            chunk = todo[start : start + _EMBED_CHUNK_FILES]
-            events: list[tuple[int, str, str]] = []
-            embed_only: list[_EmbedOnly] = []
-            pending = _prepare_chunk(
-                conn, project_root, chunk, max_file_bytes, embedder, stats,
-                events, pool, stopwords, retrieval_policy,
-                embed_only=embed_only,
-                require_projection_vectors=projection is not None,
+        next_sub: _SubmittedChunk | None = None
+        if use_pipeline:
+            next_sub = _submit_chunk(
+                conn, project_root, chunks[0], max_file_bytes, embedder, stats,
+                pool, stopwords, retrieval_policy,
+                require_projection_vectors=False,
                 cached_states=cached_states,
                 now_ns=now_ns,
             )
+        for ci, chunk in enumerate(chunks):
+            if use_pipeline:
+                assert next_sub is not None
+                cur_sub = next_sub
+                # Submit next chunk BEFORE collecting/writing the current chunk so worker
+                # processes stay saturated during tail stragglers and SQLite writes.
+                if ci + 1 < len(chunks):
+                    next_sub = _submit_chunk(
+                        conn, project_root, chunks[ci + 1], max_file_bytes, embedder, stats,
+                        pool, stopwords, retrieval_policy,
+                        require_projection_vectors=False,
+                        cached_states=cached_states,
+                        now_ns=now_ns,
+                    )
+                else:
+                    next_sub = None
+                pending = _finish_chunk(cur_sub, embedder, stats)
+                events = cur_sub.events
+                embed_only = cur_sub.embed_only
+            else:
+                events = []
+                embed_only = []
+                pending = _prepare_chunk(
+                    conn, project_root, chunk, max_file_bytes, embedder, stats,
+                    events, pool, stopwords, retrieval_policy,
+                    embed_only=embed_only,
+                    require_projection_vectors=projection is not None,
+                    cached_states=cached_states,
+                    now_ns=now_ns,
+                )
             _embed_pending(pending, embedder, stores, embed_only=embed_only)
             if projection is not None and pending:
                 prepared = projection.prepare([item.passages for item in pending])
@@ -395,9 +428,9 @@ def index_files(
                         raise IndexVersionError("source changed while encoding; retry indexing")
             if embed_only:
                 _write_embed_only(conn, embed_only, stats, events, stores)
-            _write_pending(conn, pending, stats, events, stores)
+            _write_pending(conn, pending, stats, events, stores, postings_acc=postings_acc)
             if stores is not None:
-                # Once per chunk rather than once per file: 128 files' worth of
+                # Once per chunk rather than once per file: 128-256 files' worth of
                 # vectors per fsync instead of 65 907 of them on a kernel-sized
                 # install.
                 for store in stores.by_space.values():
@@ -408,12 +441,13 @@ def index_files(
                 # writes happen, so without this they would all print first.
                 for _order, rel_posix, status in sorted(events):
                     on_progress(rel_posix, status)
+        if postings_acc:
+            from ken.retrieval.storage import flush_bulk_term_postings
+            from ken.vectors import immediate
+
+            with immediate(conn):
+                flush_bulk_term_postings(conn, postings_acc, segment_id=0)
     finally:
-        if deferred_terms_index:
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_ci_passage_terms_term "
-                "ON ci_passage_terms(term,passage_id)"
-            )
         if disabled_fks_for_bulk:
             conn.execute("PRAGMA foreign_keys = ON")
         if tuned_bulk_pragmas:
@@ -540,7 +574,15 @@ def _parse_all(jobs: list[tuple[str, str, bytes]], pool) -> list:
         return [_parse_job(job) for job in jobs]
 
 
-def _parse_and_prepare_all(jobs: list[tuple[str, str, bytes, int | None]], pool) -> list:
+def _parse_and_prepare_batch(batch: list[tuple[str, str, bytes, int | None, bool]]) -> list:
+    return [_parse_and_prepare_job(job) for job in batch]
+
+
+def _plain_prepare_batch(batch: list[tuple[str, bytes, int, bool]]) -> list:
+    return [_plain_prepare_job(job) for job in batch]
+
+
+def _parse_and_prepare_all(jobs: list[tuple[str, str, bytes, int | None, bool]], pool) -> list:
     if pool is None or not jobs:
         return [_parse_and_prepare_job(job) for job in jobs]
     try:
@@ -549,7 +591,7 @@ def _parse_and_prepare_all(jobs: list[tuple[str, str, bytes, int | None]], pool)
         return [_parse_and_prepare_job(job) for job in jobs]
 
 
-def _prepare_plain_all(jobs: list[tuple[str, bytes, int]], pool) -> list:
+def _prepare_plain_all(jobs: list[tuple[str, bytes, int, bool]], pool) -> list:
     if pool is None or len(jobs) < 8:
         return [_plain_prepare_job(job) for job in jobs]
     try:
@@ -558,40 +600,37 @@ def _prepare_plain_all(jobs: list[tuple[str, bytes, int]], pool) -> list:
         return [_plain_prepare_job(job) for job in jobs]
 
 
-def _prepare_chunk(
+@dataclass
+class _SubmittedChunk:
+    pending: list[_Pending]
+    events: list[tuple[int, str, str]]
+    embed_only: list[_EmbedOnly]
+    plain_jobs: list[tuple[str, bytes, int, bool]]
+    plain_awaiting: list[_Pending]
+    plain_futures: list[object] | None
+    jobs: list[tuple[str, str, bytes, int | None, bool]]
+    awaiting: list[_Pending]
+    job_futures: list[object] | None
+    retrieval_policy: "PassagePolicy"
+
+
+def _submit_chunk(
     conn: sqlite3.Connection,
     project_root: Path,
     chunk: list[Path],
     max_file_bytes: int,
     embedder: "Embedder | None",
     stats: IndexStats,
-    events: list[tuple[int, str, str]],
     pool=None,
     stopwords: set[str] | None = None,
     retrieval_policy: "PassagePolicy | None" = None,
     *,
-    embed_only: list[_EmbedOnly] | None = None,
     require_projection_vectors: bool = False,
     cached_states: Mapping[str, _CachedFileState] | None = None,
     now_ns: int | None = None,
-) -> list[_Pending]:
-    """Read, hash and parse every file in *chunk*; collect the texts to embed.
-
-    Nothing is written and nothing is embedded here. File bytes are dropped as
-    soon as the parser has consumed them, so what survives into the chunk is
-    parse results and short strings.
-
-    The cheap-and-serial part (stat, read, hash, the unchanged check) stays in
-    this process on purpose: it is under a tenth of a second for the whole
-    chunk, and doing it here is what lets an unchanged file be skipped *before*
-    its bytes are shipped to a worker. Only parsing crosses the process
-    boundary.
-    """
-    from ken.embedder import (
-        embed_file_text,
-        embed_intent_text,
-        embed_symbol_text,
-    )
+) -> _SubmittedChunk:
+    """Scan *chunk* and dispatch worker batches asynchronously (non-blocking when *pool* is set)."""
+    from ken.embedder import embed_file_text, embed_intent_text
     from ken.parsers.types import ParsedFile
     from ken.retrieval.passages import (
         EXTRACTOR_VERSION,
@@ -607,11 +646,14 @@ def _prepare_chunk(
     need_embedding = embedder is not None
     safe_mtime_cutoff = (now_ns if now_ns is not None else time.time_ns()) - _MTIME_SAFETY_NS
 
+    events: list[tuple[int, str, str]] = []
+    embed_only: list[_EmbedOnly] = []
     pending: list[_Pending] = []
-    jobs: list[tuple[str, str, bytes, int | None]] = []
+    jobs: list[tuple[str, str, bytes, int | None, bool]] = []
     awaiting: list[_Pending] = []
-    plain_jobs: list[tuple[str, bytes, int]] = []
+    plain_jobs: list[tuple[str, bytes, int, bool]] = []
     plain_awaiting: list[_Pending] = []
+
     for order, rel in enumerate(chunk):
         stats.visited += 1
         rel_posix = rel.as_posix()
@@ -667,12 +709,12 @@ def _prepare_chunk(
                 stats.unchanged += 1
                 events.append((order, rel_posix, "unchanged"))
                 continue
-            if state == "embed_only" and embed_only is not None and file_row is not None:
+            if state == "embed_only" and file_row is not None:
                 embed_only.append(_build_embed_only(conn, file_row, rel_posix, order))
                 continue
 
             if lexical_max_tokens is not None and pool is not None:
-                plain_jobs.append((rel_posix, data, lexical_max_tokens))
+                plain_jobs.append((rel_posix, data, lexical_max_tokens, require_projection_vectors))
                 plain_awaiting.append(
                     _Pending(
                         rel=rel_posix,
@@ -706,10 +748,6 @@ def _prepare_chunk(
             del data
             if embedder is not None:
                 stem = Path(rel_posix).stem
-                # A file embedding is a *document*, so it must go through
-                # embed_passages. Asymmetric models (e5, Qwen3) prepend a
-                # question instruction on the query side; encoding a stored
-                # vector with it puts the index in the wrong space.
                 item.texts.append(embed_file_text(None, stem, intent_texts[:1]))
                 item.slots.append(("file",))
                 for i, text in enumerate(intent_texts):
@@ -742,17 +780,13 @@ def _prepare_chunk(
             continue
         if (
             state == "embed_only"
-            and embed_only is not None
             and file_row is not None
             and file_row["language"] == language
         ):
             embed_only.append(_build_embed_only(conn, file_row, rel_posix, order))
             continue
 
-        # Queued rather than parsed: the whole chunk goes through the pool in
-        # one call below, so the workers stay busy instead of being handed one
-        # file at a time.
-        jobs.append((language, rel_posix, data, lexical_max_tokens))
+        jobs.append((language, rel_posix, data, lexical_max_tokens, require_projection_vectors))
         awaiting.append(
             _Pending(
                 rel=rel_posix,
@@ -767,12 +801,68 @@ def _prepare_chunk(
             )
         )
 
-    if plain_awaiting:
-        for item, res in zip(plain_awaiting, _prepare_plain_all(plain_jobs, pool)):
+    plain_futures: list[object] | None = None
+    if pool is not None and len(plain_jobs) >= 8:
+        try:
+            plain_futures = [
+                pool.submit(_plain_prepare_batch, plain_jobs[i : i + 8])
+                for i in range(0, len(plain_jobs), 8)
+            ]
+        except Exception:
+            plain_futures = None
+
+    job_futures: list[object] | None = None
+    if pool is not None and jobs:
+        try:
+            job_futures = [
+                pool.submit(_parse_and_prepare_batch, jobs[i : i + 8])
+                for i in range(0, len(jobs), 8)
+            ]
+        except Exception:
+            job_futures = None
+
+    return _SubmittedChunk(
+        pending=pending,
+        events=events,
+        embed_only=embed_only,
+        plain_jobs=plain_jobs,
+        plain_awaiting=plain_awaiting,
+        plain_futures=plain_futures,
+        jobs=jobs,
+        awaiting=awaiting,
+        job_futures=job_futures,
+        retrieval_policy=policy,
+    )
+
+
+def _finish_chunk(
+    sub: _SubmittedChunk,
+    embedder: "Embedder | None",
+    stats: IndexStats,
+) -> list[_Pending]:
+    """Collect worker results from *sub* with serial fallback on pool failure."""
+    from ken.embedder import embed_file_text, embed_intent_text, embed_symbol_text
+    from ken.retrieval.passages import extract_passages
+
+    pending = sub.pending
+    events = sub.events
+
+    if sub.plain_awaiting:
+        plain_results: list | None = None
+        if sub.plain_futures is not None:
+            try:
+                plain_results = []
+                for fut in sub.plain_futures:
+                    plain_results.extend(fut.result())
+            except Exception:
+                plain_results = None
+        if plain_results is None:
+            plain_results = [_plain_prepare_job(job) for job in sub.plain_jobs]
+        for item, res in zip(sub.plain_awaiting, plain_results):
             intent_texts, source_sha256, passages, prepared = res
             item.intent_texts = intent_texts
             item.source_sha256 = source_sha256
-            item.passages = passages
+            item.passages = passages or []
             item.prepared_passages = prepared
             if embedder is not None:
                 stem = Path(item.rel).stem
@@ -783,9 +873,21 @@ def _prepare_chunk(
                     item.slots.append(("plain_intent", i))
             pending.append(item)
 
-    if not awaiting:
+    if not sub.awaiting:
         return pending
-    for item, result, job in zip(awaiting, _parse_and_prepare_all(jobs, pool), jobs):
+
+    parse_results: list | None = None
+    if sub.job_futures is not None:
+        try:
+            parse_results = []
+            for fut in sub.job_futures:
+                parse_results.extend(fut.result())
+        except Exception:
+            parse_results = None
+    if parse_results is None:
+        parse_results = [_parse_and_prepare_job(job) for job in sub.jobs]
+
+    for item, result, job in zip(sub.awaiting, parse_results, sub.jobs):
         if result is None:
             stats.skipped_io_error += 1
             events.append((item.order, item.rel, "skipped:parse_error"))
@@ -793,13 +895,13 @@ def _prepare_chunk(
         parsed, source_sha256, passages, prepared = result
         item.parsed = parsed
         item.source_sha256 = source_sha256
-        if passages is not None:
-            item.passages = passages
+        if prepared is not None:
+            item.passages = passages or []
             item.prepared_passages = prepared
         else:
             item.passages = extract_passages(
                 job[2], parsed, path=item.rel,
-                language=item.language or "text", policy=retrieval_policy,
+                language=item.language or "text", policy=sub.retrieval_policy,
             )
         if embedder is not None:
             for i, s in enumerate(parsed.symbols):
@@ -812,7 +914,6 @@ def _prepare_chunk(
                     item.slots.append(("symbol_doc", i))
             stem = Path(item.rel).stem
             top_names = [s.name for s in parsed.symbols[:8]]
-            # Documents, not queries — see the note on the no-parse path above.
             item.texts.append(embed_file_text(item.language, stem, top_names))
             item.slots.append(("file",))
             if parsed.docstring:
@@ -821,6 +922,56 @@ def _prepare_chunk(
                 )
                 item.slots.append(("module_doc",))
         pending.append(item)
+    return pending
+
+
+def _prepare_chunk(
+    conn: sqlite3.Connection,
+    project_root: Path,
+    chunk: list[Path],
+    max_file_bytes: int,
+    embedder: "Embedder | None",
+    stats: IndexStats,
+    events: list[tuple[int, str, str]],
+    pool=None,
+    stopwords: set[str] | None = None,
+    retrieval_policy: "PassagePolicy | None" = None,
+    *,
+    embed_only: list[_EmbedOnly] | None = None,
+    require_projection_vectors: bool = False,
+    cached_states: Mapping[str, _CachedFileState] | None = None,
+    now_ns: int | None = None,
+) -> list[_Pending]:
+    """Read, hash and parse every file in *chunk*; collect the texts to embed.
+
+    Nothing is written and nothing is embedded here. File bytes are dropped as
+    soon as the parser has consumed them, so what survives into the chunk is
+    parse results and short strings.
+
+    The cheap-and-serial part (stat, read, hash, the unchanged check) stays in
+    this process on purpose: it is under a tenth of a second for the whole
+    chunk, and doing it here is what lets an unchanged file be skipped *before*
+    its bytes are shipped to a worker. Only parsing crosses the process
+    boundary.
+    """
+    sub = _submit_chunk(
+        conn,
+        project_root,
+        chunk,
+        max_file_bytes,
+        embedder,
+        stats,
+        pool,
+        stopwords,
+        retrieval_policy,
+        require_projection_vectors=require_projection_vectors,
+        cached_states=cached_states,
+        now_ns=now_ns,
+    )
+    pending = _finish_chunk(sub, embedder, stats)
+    events.extend(sub.events)
+    if embed_only is not None:
+        embed_only.extend(sub.embed_only)
     return pending
 
 
@@ -1079,6 +1230,8 @@ def _write_pending(
     stats: IndexStats,
     events: list[tuple[int, str, str]],
     stores: "_Stores | None" = None,
+    *,
+    postings_acc: dict | None = None,
 ) -> None:
     """Persist one chunk atomically in a single ``BEGIN IMMEDIATE`` transaction."""
     if not pending:
@@ -1088,11 +1241,11 @@ def _write_pending(
     with immediate(conn):
         for item in pending:
             if item.language is None:
-                _write_plain(conn, item, stores)
+                _write_plain(conn, item, stores, postings_acc=postings_acc)
                 stats.skipped_no_lang += 1
                 events.append((item.order, item.rel, "indexed:noparse"))
             else:
-                _write_parsed(conn, item, stores)
+                _write_parsed(conn, item, stores, postings_acc=postings_acc)
                 stats.parsed += 1
                 stats.symbols += len(item.parsed.symbols)
                 stats.imports += len(item.parsed.imports)
@@ -1166,7 +1319,11 @@ def _reuse_or_allocate_file_slot(conn: sqlite3.Connection, file_id: int) -> int:
 
 
 def _write_plain(
-    conn: sqlite3.Connection, item: _Pending, stores: "_Stores | None" = None
+    conn: sqlite3.Connection,
+    item: _Pending,
+    stores: "_Stores | None" = None,
+    *,
+    postings_acc: dict | None = None,
 ) -> None:
     from ken.vectors import immediate
 
@@ -1212,11 +1369,15 @@ def _write_plain(
                     for pos, (i, intent_text) in enumerate(intents)
                 ],
             )
-        _write_retrieval(conn, file_id, item, symbols_by_key={})
+        _write_retrieval(conn, file_id, item, symbols_by_key={}, postings_acc=postings_acc)
 
 
 def _write_parsed(
-    conn: sqlite3.Connection, item: _Pending, stores: "_Stores | None" = None
+    conn: sqlite3.Connection,
+    item: _Pending,
+    stores: "_Stores | None" = None,
+    *,
+    postings_acc: dict | None = None,
 ) -> None:
     from ken.vectors import immediate
 
@@ -1330,7 +1491,9 @@ def _write_parsed(
                 "INSERT INTO ci_imports(from_file_id, to_module, line) VALUES (?, ?, ?)",
                 [(file_id, imp.module, imp.line) for imp in parsed.imports],
             )
-        _write_retrieval(conn, file_id, item, symbols_by_key=symbols_by_key)
+        _write_retrieval(
+            conn, file_id, item, symbols_by_key=symbols_by_key, postings_acc=postings_acc
+        )
 
 
 def _write_retrieval(
@@ -1339,6 +1502,7 @@ def _write_retrieval(
     item: _Pending,
     *,
     symbols_by_key: Mapping[tuple[str, str | None, int, int], int] | None = None,
+    postings_acc: dict | None = None,
 ) -> None:
     from ken.retrieval import storage
     from ken.retrieval.embedding_store import reclaim_embeddings
@@ -1353,6 +1517,7 @@ def _write_retrieval(
         prepared=item.prepared_passages,
         known_new=item.is_new,
         symbols_by_key=symbols_by_key,
+        postings_acc=postings_acc,
     )
     if item.retrieval_projection is not None:
         item.retrieval_projection.publish(conn, passage_ids)
@@ -1459,8 +1624,14 @@ def delete_file(conn: sqlite3.Connection, rel: str) -> bool:
     Returns True if a row was actually deleted.  Used by the watcher when
     a file disappears from disk.
     """
+    from ken.retrieval.storage import delete_file_postings
+
     with conn:
-        cur = conn.execute("DELETE FROM ci_files WHERE path = ?", (rel,))
+        row = conn.execute("SELECT id FROM ci_files WHERE path = ?", (rel,)).fetchone()
+        if row is None:
+            return False
+        delete_file_postings(conn, int(row[0]))
+        cur = conn.execute("DELETE FROM ci_files WHERE id = ?", (int(row[0]),))
         return cur.rowcount > 0
 
 
@@ -1492,8 +1663,16 @@ def delete_path(conn: sqlite3.Connection, rel: str) -> int:
     both the exact path and the ``rel/`` prefix prevents stale indexed files
     from surviving that compact event.
     """
+    from ken.retrieval.storage import delete_file_postings
+
     prefix = rel.rstrip("/") + "/"
     with conn:
+        rows = conn.execute(
+            "SELECT id FROM ci_files WHERE path = ? OR substr(path, 1, ?) = ?",
+            (rel.rstrip("/"), len(prefix), prefix),
+        ).fetchall()
+        for row in rows:
+            delete_file_postings(conn, int(row[0]))
         cur = conn.execute(
             "DELETE FROM ci_files WHERE path = ? OR substr(path, 1, ?) = ?",
             (rel.rstrip("/"), len(prefix), prefix),

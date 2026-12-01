@@ -748,17 +748,70 @@ def index_embeddings(conn: sqlite3.Connection, profile: RetrievalProfile, *,
                 continue
             by_text = encode_texts(conn, view, profile.vector_revision(view), list(texts.values()), encoder)
             prepared[view] = (texts, {pid: by_text[text] for pid, text in texts.items()})
-    with immediate(conn):
-        if generation(conn) != source_generation:
-            raise IndexVersionError("source changed while encoding; retry indexing")
-        for view, (texts, vectors_by_id) in prepared.items():
-            put_embeddings(conn, view, profile.vector_revision(view), texts, vectors_by_id)
-        conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_profile',?) "
-                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                     (json.dumps(profile.to_dict(), sort_keys=True),))
-        if prepared:
-            reclaim_embeddings(conn)
-        conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_representation_version',?) "
-                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(profile.representation_version),))
-        conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_profile_fingerprint',?) "
-                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (profile.fingerprint,))
+    empty_vectors = (
+        len(passages) >= 2000
+        and conn.execute("SELECT 1 FROM ci_passage_vectors LIMIT 1").fetchone() is None
+    )
+    empty_embeddings = (
+        empty_vectors
+        and conn.execute("SELECT 1 FROM ci_retrieval_embeddings LIMIT 1").fetchone() is None
+    )
+    disabled_fks_for_bulk = False
+    tuned_pragmas = False
+    if empty_vectors and prepared and not conn.in_transaction:
+        try:
+            conn.execute("PRAGMA cache_size = -131072")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            tuned_pragmas = True
+            fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row and int(fk_row[0]) == 1:
+                conn.execute("PRAGMA foreign_keys = OFF")
+                disabled_fks_for_bulk = True
+        except sqlite3.OperationalError:
+            pass
+    try:
+        with immediate(conn):
+            if generation(conn) != source_generation:
+                raise IndexVersionError("source changed while encoding; retry indexing")
+            deferred_pv_index = False
+            deferred_dim_index = False
+            if empty_vectors and prepared:
+                try:
+                    conn.execute("DROP INDEX IF EXISTS idx_ci_passage_vectors_embedding")
+                    deferred_pv_index = True
+                    if empty_embeddings:
+                        conn.execute("DROP INDEX IF EXISTS idx_ci_retrieval_embeddings_dim")
+                        deferred_dim_index = True
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                for view, (texts, vectors_by_id) in prepared.items():
+                    put_embeddings(conn, view, profile.vector_revision(view), texts, vectors_by_id)
+            finally:
+                if deferred_dim_index:
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_ci_retrieval_embeddings_dim "
+                        "ON ci_retrieval_embeddings(view,model_revision,dimension)"
+                    )
+                if deferred_pv_index:
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_ci_passage_vectors_embedding "
+                        "ON ci_passage_vectors(embedding_id)"
+                    )
+            conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_profile',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (json.dumps(profile.to_dict(), sort_keys=True),))
+            if prepared and not empty_vectors:
+                reclaim_embeddings(conn)
+            conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_representation_version',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(profile.representation_version),))
+            conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_profile_fingerprint',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (profile.fingerprint,))
+    finally:
+        if disabled_fks_for_bulk:
+            conn.execute("PRAGMA foreign_keys = ON")
+        if tuned_pragmas:
+            try:
+                conn.execute("PRAGMA cache_size = -16384")
+            except sqlite3.OperationalError:
+                pass

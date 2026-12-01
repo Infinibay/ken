@@ -63,10 +63,44 @@ class EvidenceReranker:
             raise ValueError('query expansion must return nonempty text')
         return expanded
 
+    def prerank_static(
+        self,
+        request: SearchRequest,
+        candidates: Sequence[Candidate],
+        descriptions: Mapping[EntityKey, OwnerDescription],
+        *,
+        expanded_query: str | None = None,
+    ) -> tuple[Any, list[int]]:
+        """Score candidates with static evidence features alone to shortlist for contextual cascade."""
+        expanded = self.prepare_query(request.query) if expanded_query is None else expanded_query
+        matrix = evidence_features(
+            request,
+            candidates,
+            descriptions,
+            encoder=self.encoder,
+            stem_words=self.stem_words,
+            expanded_query=expanded,
+        )
+        if not candidates:
+            return matrix, []
+        if self.feature_version >= 2:
+            ctx_cols = len(CONTEXTUAL_FEATURES) + (
+                len(SOURCE_VIEW_FEATURES) if self.feature_version == 3 else 0
+            )
+            values = np.column_stack(
+                (matrix.values, np.zeros((len(candidates), ctx_cols), dtype=np.float64))
+            )
+        else:
+            values = matrix.values
+        scores = self.model.predict(values)
+        order = np.argsort(-scores, kind='stable').tolist()
+        return matrix, order
+
     def rank(self, request: SearchRequest, candidates: Sequence[Candidate],
              descriptions: Mapping[EntityKey, OwnerDescription], *,
              expanded_query: str | None = None, evidence_version: int = 1,
-             trace: RankingTrace | None = None) -> list[CodeMatch]:
+             trace: RankingTrace | None = None,
+             precomputed_evidence: Any | None = None) -> list[CodeMatch]:
         if evidence_version not in (1, 2, 3):
             raise ValueError('unsupported source evidence policy')
         if len(candidates) == 1 and candidates[0].signals.get('exact'):
@@ -78,8 +112,14 @@ class EvidenceReranker:
                              policy='unique_exact', piece_kind=requested_piece_kind(request))
             return matches
         expanded = self.prepare_query(request.query) if expanded_query is None else expanded_query
-        matrix = evidence_features(request, candidates, descriptions, encoder=self.encoder,
-            stem_words=self.stem_words, expanded_query=expanded)
+        matrix = (
+            precomputed_evidence
+            if precomputed_evidence is not None
+            else evidence_features(
+                request, candidates, descriptions, encoder=self.encoder,
+                stem_words=self.stem_words, expanded_query=expanded,
+            )
+        )
         values = (np.column_stack((matrix.values, contextual_features(candidates,
             source_views=self.feature_version == 3).values))
                   if self.feature_version >= 2 else matrix.values)

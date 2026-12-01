@@ -3,15 +3,41 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import os
 import sqlite3
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
 
 from ken.retrieval.storage import generation
+
+
+def _hash_unique_texts(unique_texts: list[str]) -> list[str]:
+    """Compute SHA-256 hex digests, using threads for large batches (OpenSSL releases GIL)."""
+    n = len(unique_texts)
+    if n < 2048:
+        sha256 = hashlib.sha256
+        return [sha256(t.encode()).hexdigest() for t in unique_texts]
+    workers = min(8, os.cpu_count() or 1)
+    if workers <= 1:
+        sha256 = hashlib.sha256
+        return [sha256(t.encode()).hexdigest() for t in unique_texts]
+    chunk = (n + workers - 1) // workers
+    slices = [unique_texts[i : i + chunk] for i in range(0, n, chunk)]
+
+    def _hash_slice(items: list[str]) -> list[str]:
+        sha = hashlib.sha256
+        return [sha(t.encode()).hexdigest() for t in items]
+
+    out: list[str] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for part in pool.map(_hash_slice, slices):
+            out.extend(part)
+    return out
 
 
 class IndexVersionError(ValueError):
@@ -57,11 +83,13 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
     pids = list(vectors.keys())
     dimension: int | None = None
     prepared_hashes: list[str] = []
-    unique_artifacts: dict[str, bytes] = {}
+    unique_artifacts: dict[str, memoryview | bytes] = {}
+    matrix_ref: np.ndarray | None = None
     if pids:
-        hash_cache: dict[str, str] = {}
-        unique_order: list[str] = []
+        text_to_slot: dict[str, int] = {}
+        unique_texts: list[str] = []
         unique_arrays: list[np.ndarray] = []
+        pid_slots: list[int] = []
         for pid in pids:
             array = np.asarray(vectors[pid], dtype=np.float32)
             if array.ndim != 1 or not array.size:
@@ -70,26 +98,29 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
                 raise ValueError("mixed embedding dimensions")
             dimension = int(array.size)
             text = texts[pid]
-            digest = hash_cache.get(text)
-            if digest is None:
-                digest = hashlib.sha256(text.encode()).hexdigest()
-                hash_cache[text] = digest
-                unique_order.append(digest)
+            slot = text_to_slot.get(text)
+            if slot is None:
+                slot = len(unique_texts)
+                text_to_slot[text] = slot
+                unique_texts.append(text)
                 unique_arrays.append(array)
             else:
                 # Still reject non-finite or zero duplicate vectors if caller passed inconsistent data.
                 if not np.isfinite(array).all() or float(np.dot(array, array)) <= 0.0:
                     raise ValueError("embedding must be a finite, nonempty vector")
-            prepared_hashes.append(digest)
-        matrix = np.stack(unique_arrays, axis=0)
+            pid_slots.append(slot)
+        unique_digests = _hash_unique_texts(unique_texts)
+        prepared_hashes = [unique_digests[s] for s in pid_slots]
+        matrix = np.ascontiguousarray(np.stack(unique_arrays, axis=0), dtype=np.float32)
         if not np.isfinite(matrix).all():
             raise ValueError("embedding must be a finite, nonempty vector")
         norms = np.linalg.norm(matrix, axis=1)
         if not np.all(norms > 0):
             raise ValueError("embedding must have a positive norm")
-        matrix = matrix / norms[:, None]
-        for idx, digest in enumerate(unique_order):
-            unique_artifacts[digest] = matrix[idx].tobytes()
+        matrix /= norms[:, None]
+        matrix_ref = matrix
+        for idx, digest in enumerate(unique_digests):
+            unique_artifacts[digest] = memoryview(matrix[idx])
     for start in range(0, len(pids), 4000):
         batch = pids[start : start + 4000]
         found = conn.execute(
@@ -112,9 +143,11 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
     ):
         raise IndexVersionError("model dimension changed; reindex with an immutable revision")
     if unique_artifacts:
+        # Sort by text_hash so UNIQUE(view, model_revision, text_hash) appends at the right
+        # edge of its B-tree instead of triggering tens of thousands of random page splits.
         artifact_rows = [
             (view, model_revision, text_hash, int(dimension), blob)
-            for text_hash, blob in unique_artifacts.items()
+            for text_hash, blob in sorted(unique_artifacts.items())
         ]
         # 5 params/row -> 500 rows = 2,500 params (well below SQLite's 32,766 limit).
         # RETURNING avoids a second SELECT pass for every freshly inserted artifact.
@@ -161,15 +194,16 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
             (pid, view, artifact_ids[text_hash])
             for pid, text_hash in zip(pids, prepared_hashes, strict=True)
         )
-        pv_full = (len(pv_rows) // batch_sz) * batch_sz
+        pv_batch_sz = 1000
+        pv_full = (len(pv_rows) // pv_batch_sz) * pv_batch_sz
         if pv_full:
             sql_pv_full = (
                 "INSERT INTO ci_passage_vectors(passage_id,view,embedding_id) VALUES "
-                + ",".join("(?,?,?)" for _ in range(batch_sz))
+                + ",".join("(?,?,?)" for _ in range(pv_batch_sz))
                 + " ON CONFLICT(passage_id,view) DO UPDATE SET embedding_id=excluded.embedding_id"
             )
-            for start in range(0, pv_full, batch_sz):
-                conn.execute(sql_pv_full, tuple(chain(pv_rows[start : start + batch_sz])))
+            for start in range(0, pv_full, pv_batch_sz):
+                conn.execute(sql_pv_full, tuple(chain(pv_rows[start : start + pv_batch_sz])))
         if pv_full < len(pv_rows):
             rem_pv = pv_rows[pv_full:]
             sql_pv_rem = (
@@ -178,6 +212,7 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
                 + " ON CONFLICT(passage_id,view) DO UPDATE SET embedding_id=excluded.embedding_id"
             )
             conn.execute(sql_pv_rem, tuple(chain(rem_pv)))
+    del matrix_ref
     if pids:
         conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_generation','1') "
                      "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")

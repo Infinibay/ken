@@ -145,6 +145,16 @@ CREATE TABLE IF NOT EXISTS ci_passage_terms (
     PRIMARY KEY(passage_id,field,term)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_ci_passage_terms_term ON ci_passage_terms(term,passage_id);
+CREATE TABLE IF NOT EXISTS ci_term_postings (
+    term TEXT NOT NULL,
+    segment_id INTEGER NOT NULL,
+    postings BLOB NOT NULL,
+    PRIMARY KEY(term,segment_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ci_file_posting_terms (
+    file_id INTEGER PRIMARY KEY REFERENCES ci_files(id) ON DELETE CASCADE,
+    terms_blob BLOB NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_retrieval_embeddings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     view TEXT NOT NULL,

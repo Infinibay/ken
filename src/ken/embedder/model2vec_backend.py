@@ -179,7 +179,7 @@ class RegisteredStaticEncoder:
             if raw_max == 0:
                 return
             max_l = min(max_length, raw_max) if max_length is not None else raw_max
-            ids_2d = np.full((len(idxs), max_l), pad_id, dtype=np.intp)
+            ids_2d = np.full((len(idxs), max_l), pad_id, dtype=np.int32)
             for row, i in enumerate(idxs):
                 length = lens[i]
                 if not length:

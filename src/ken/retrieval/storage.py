@@ -1,10 +1,12 @@
 """File-transactional projections of canonical code identities and source passages."""
 from __future__ import annotations
 
+import array
 import hashlib
 import itertools
 import json
 import sqlite3
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -14,7 +16,18 @@ from ken.retrieval.tokenization import code_token_counts
 
 
 _SQLITE_MULTIROW_BATCH = 500
-_TERMS_MULTIROW_BATCH = 1000
+_POSTINGS_MULTIROW_BATCH = 500
+POSTING_FIELDS: tuple[str, ...] = ("body", "documentation", "identity", "path", "signature")
+FIELD_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(POSTING_FIELDS)}
+_IS_LITTLE_ENDIAN = sys.byteorder == "little"
+
+
+def _array_to_le_bytes(arr: array.array) -> bytes | memoryview:
+    if _IS_LITTLE_ENDIAN:
+        return memoryview(arr)
+    copy = array.array("I", arr)
+    copy.byteswap()
+    return copy.tobytes()
 
 
 @dataclass(frozen=True)
@@ -30,11 +43,12 @@ class PreparedPassageRecord:
     implementation_start_line: int | None
     source_hash: str
     lengths: tuple[tuple[str, int], ...]
-    terms: tuple[tuple[str, str, int], ...]
+    # Pre-packed (term, (tf << 3) | field_id) pairs computed inside worker processes.
+    packed_terms: tuple[tuple[str, int], ...]
 
 
 def prepare_passage_records(passages: Sequence[Passage]) -> list[PreparedPassageRecord]:
-    """Serialize fields and compute sorted lexical term counts outside SQLite writes.
+    """Serialize fields and compute packed lexical term counts outside SQLite writes.
 
     Field strings other than ``body`` (``path``, ``identity``, ``signature``,
     ``documentation``) repeat verbatim across passages of the same symbol/file,
@@ -43,16 +57,15 @@ def prepare_passage_records(passages: Sequence[Passage]) -> list[PreparedPassage
     field_cache: dict[str, tuple[int, list[tuple[str, int]]]] = {}
     records: list[PreparedPassageRecord] = []
     dumps = json.dumps
+    field_to_id = FIELD_TO_ID
     for p in passages:
         symbol_key = (
             (p.entity.kind, p.entity.qualname, p.entity_span.start_line, p.entity_span.end_line)
             if p.entity.qualname is not None
             else None
         )
-        # Sort field names so (passage_id, field, term) inserts append at the right
-        # edge of the WITHOUT ROWID primary B-tree.
         lengths: list[tuple[str, int]] = []
-        terms: list[tuple[str, str, int]] = []
+        packed_terms: list[tuple[str, int]] = []
         for name in sorted(p.fields):
             text = p.fields[name]
             if name != "body":
@@ -64,8 +77,9 @@ def prepare_passage_records(passages: Sequence[Passage]) -> list[PreparedPassage
             else:
                 total, pairs = code_token_counts(text)
             lengths.append((name, total))
+            fid = field_to_id[name]
             for term, tf in pairs:
-                terms.append((name, term, tf))
+                packed_terms.append((term, (tf << 3) | fid))
         records.append(
             PreparedPassageRecord(
                 symbol_key=symbol_key,
@@ -77,10 +91,50 @@ def prepare_passage_records(passages: Sequence[Passage]) -> list[PreparedPassage
                 implementation_start_line=p.implementation_start_line,
                 source_hash=p.source_hash,
                 lengths=tuple(lengths),
-                terms=tuple(terms),
+                packed_terms=tuple(packed_terms),
             )
         )
     return records
+
+
+def flush_bulk_term_postings(
+    conn: sqlite3.Connection,
+    postings_acc: Mapping[str, array.array],
+    *,
+    segment_id: int = 0,
+) -> None:
+    """Write accumulated term postings in sorted PK order as compact binary blobs."""
+    if not postings_acc:
+        return
+    rows = [
+        (term, segment_id, _array_to_le_bytes(arr))
+        for term, arr in sorted(postings_acc.items())
+    ]
+    conn.executemany(
+        "INSERT OR REPLACE INTO ci_term_postings(term,segment_id,postings) VALUES (?,?,?)",
+        rows,
+    )
+
+
+def delete_file_postings(conn: sqlite3.Connection, file_id: int) -> None:
+    """Remove per-file incremental postings for *file_id*, if any were recorded."""
+    row = conn.execute(
+        "SELECT terms_blob FROM ci_file_posting_terms WHERE file_id=?",
+        (file_id,),
+    ).fetchone()
+    if row is None:
+        return
+    raw = bytes(row[0])
+    if raw:
+        terms = raw.decode("utf-8").split("\x00")
+        for start in range(0, len(terms), 900):
+            batch = terms[start : start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            conn.execute(
+                f"DELETE FROM ci_term_postings WHERE segment_id=? AND term IN ({placeholders})",
+                (file_id, *batch),
+            )
+    conn.execute("DELETE FROM ci_file_posting_terms WHERE file_id=?", (file_id,))
 
 
 def _insert_many_rows(
@@ -117,7 +171,8 @@ def replace_file_passages(conn: sqlite3.Connection, file_id: int,
                           policy: PassagePolicy | None = None,
                           prepared: Sequence[PreparedPassageRecord] | None = None,
                           known_new: bool = False,
-                          symbols_by_key: Mapping[tuple[str, str, int, int], int] | None = None) -> list[int]:
+                          symbols_by_key: Mapping[tuple[str, str, int, int], int] | None = None,
+                          postings_acc: dict[str, array.array] | None = None) -> list[int]:
     """Publish inside the caller's transaction; never commit a partial file."""
     if not conn.in_transaction:
         raise ValueError("passage replacement requires the file transaction")
@@ -139,6 +194,7 @@ def replace_file_passages(conn: sqlite3.Connection, file_id: int,
         symbols = {}
     if not known_new:
         conn.execute("DELETE FROM ci_passages WHERE file_id=?", (file_id,))
+        delete_file_postings(conn, file_id)
     ids: list[int] = []
     passage_rows: list[tuple] = []
     for rec in records:
@@ -169,12 +225,20 @@ def replace_file_passages(conn: sqlite3.Connection, file_id: int,
                 raise RuntimeError("source passage insert did not return its identity")
             ids.extend(returned)
     length_rows: list[tuple[int, str, int]] = []
-    term_rows: list[tuple[int, str, str, int]] = []
+    target_acc = postings_acc if postings_acc is not None else {}
+    acc_get = target_acc.get
+    array_cls = array.array
     for passage_id, rec in zip(ids, records, strict=True):
         for field_name, length in rec.lengths:
             length_rows.append((passage_id, field_name, length))
-        for field_name, term, tf in rec.terms:
-            term_rows.append((passage_id, field_name, term, tf))
+        for term, packed in rec.packed_terms:
+            buf = acc_get(term)
+            if buf is None:
+                buf = array_cls("I", (passage_id, packed))
+                target_acc[term] = buf
+            else:
+                buf.append(passage_id)
+                buf.append(packed)
     if length_rows:
         _insert_many_rows(
             conn,
@@ -183,13 +247,13 @@ def replace_file_passages(conn: sqlite3.Connection, file_id: int,
             length_rows,
             batch_size=_SQLITE_MULTIROW_BATCH,
         )
-    if term_rows:
-        _insert_many_rows(
-            conn,
-            "INSERT INTO ci_passage_terms(passage_id,field,term,tf) VALUES ",
-            "(?,?,?,?)",
-            term_rows,
-            batch_size=_TERMS_MULTIROW_BATCH,
+    if postings_acc is None and target_acc:
+        # Incremental per-file segment: segment_id = file_id (> 0).
+        flush_bulk_term_postings(conn, target_acc, segment_id=file_id)
+        terms_blob = "\x00".join(target_acc).encode("utf-8")
+        conn.execute(
+            "INSERT OR REPLACE INTO ci_file_posting_terms(file_id,terms_blob) VALUES (?,?)",
+            (file_id, terms_blob),
         )
     digest = source_hash or (records[0].source_hash if records else hashlib.sha256(b"").hexdigest())
     if any(rec.source_hash != digest for rec in records):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -11,8 +12,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ken.embedder.contextual_onnx import ContextEncoder, code_context_model
 from ken.model_assets import ModelPreparationError
-from ken.retrieval.best_resources import SearchResources, default_resources
+from ken.retrieval.best_resources import (
+    SearchResources,
+    default_best_profile,
+    default_resources,
+    default_static_words,
+)
 from ken.retrieval.candidates import exact_candidates, owner_descriptions, owner_passages, retrieve_contextual
 from ken.retrieval.context_preparation import OnDemandContextualRetriever, prepare_context
 from ken.retrieval.contextual import ContextualRetriever
@@ -88,11 +95,13 @@ def _passages_current_on_disk(conn: sqlite3.Connection, root: Path, profile: Ret
     return True
 
 
-def _projection(conn: sqlite3.Connection, root: Path, resources: SearchResources) -> None:
+def _projection(conn: sqlite3.Connection, root: Path, resources: SearchResources | None = None, *,
+                words=None) -> None:
     if _projection_current(conn):
         return
     profile = potion_profile()
-    encoders = {'identity': resources.words, 'behavior': resources.words}
+    encoder = words if words is not None else resources.words
+    encoders = {'identity': encoder, 'behavior': encoder}
     if _passages_current_on_disk(conn, root, profile):
         index_embeddings(conn, profile, encoders=encoders)
         return
@@ -181,6 +190,22 @@ def search_best(conn: sqlite3.Connection, root: Path, request: SearchRequest) ->
             resources = default_resources()
             context_runtime: ContextualRetriever | OnDemandContextualRetriever
             pieces: PieceSearch
+            expanded_box: list[str] = [request.query]
+            cached_prerank: list[tuple[list, dict, object] | None] = [None]
+
+            def _expand_and_record(q: str) -> str:
+                out = resources.owner_ranker.prepare_query(q)
+                expanded_box[0] = out
+                return out
+
+            def _select_for_cascade(cands: list, _limit: int) -> list[int]:
+                descs = owner_descriptions(conn, cands)
+                ev_mat, order = resources.owner_ranker.prerank_static(
+                    request, cands, descs, expanded_query=expanded_box[0]
+                )
+                cached_prerank[0] = (cands, descs, ev_mat)
+                return order
+
             if has_snapshot:
                 try:
                     project = _prepared(
@@ -193,19 +218,36 @@ def search_best(conn: sqlite3.Connection, root: Path, request: SearchRequest) ->
                     if not has_progressive:
                         raise
                     context_runtime = OnDemandContextualRetriever(
-                        resources.context, catalog, root / '.ken' / 'search-context'
+                        resources.context,
+                        catalog,
+                        root / '.ken' / 'search-context',
+                        selector=_select_for_cascade,
                     )
                     pieces = PieceSearch(catalog, resources.piece_ranker, resources.neural)
             else:
                 context_runtime = OnDemandContextualRetriever(
-                    resources.context, catalog, root / '.ken' / 'search-context'
+                    resources.context,
+                    catalog,
+                    root / '.ken' / 'search-context',
+                    selector=_select_for_cascade,
                 )
                 pieces = PieceSearch(catalog, resources.piece_ranker, resources.neural)
             candidates, expanded = retrieve_contextual(conn, root, request, resources.profile,
-                runtime=context_runtime, expand_query=resources.owner_ranker.prepare_query,
+                runtime=context_runtime, expand_query=_expand_and_record,
                 encoders={'identity': resources.words, 'behavior': resources.words})
-            matches = resources.owner_ranker.rank(request, candidates, owner_descriptions(conn, candidates),
-                expanded_query=expanded, evidence_version=3)
+            if cached_prerank[0] is not None and cached_prerank[0][0] is candidates:
+                _, descs, precomputed_ev = cached_prerank[0]
+            else:
+                descs = owner_descriptions(conn, candidates)
+                precomputed_ev = None
+            matches = resources.owner_ranker.rank(
+                request,
+                candidates,
+                descs,
+                expanded_query=expanded,
+                evidence_version=3,
+                precomputed_evidence=precomputed_ev,
+            )
             return pieces.search(request, matches, expanded_query=expanded,
                 profile_version=resources.profile.fingerprint,
                 exact=len(candidates)==1 and bool(candidates[0].signals.get('exact')))
@@ -220,6 +262,57 @@ def prepare_best(conn: sqlite3.Connection, root: Path, *,
         files = int(conn.execute('SELECT COUNT(*) FROM ci_files').fetchone()[0])
         if not files:
             return {'indexed_files': 0, 'owners': 0}
+        if background_contextual:
+            # Lightweight CPU path: avoid parsing 3,840 GBDT trees or launching a
+            # multi-minute 100%-CPU background transformer pass when on-demand
+            # two-stage contextual cascade serves queries in ~1s.
+            context_probe = ContextEncoder(code_context_model())
+            if not context_probe.uses_gpu:
+                if progress:
+                    progress("Checking source projections and reusable lexical vectors.")
+                words = default_static_words()
+                _projection(conn, root, words=words)
+                ctx_dir = root / '.ken' / 'search-context'
+                snapshots_dir = ctx_dir / 'snapshots'
+                has_existing_snapshot = (
+                    snapshots_dir.is_dir()
+                    and any(
+                        not path.parent.name.startswith('prepare-')
+                        for path in snapshots_dir.glob('*/manifest.json')
+                    )
+                )
+                want_bg = os.environ.get('KEN_BACKGROUND_CONTEXTUAL', '').strip().lower() in {
+                    '1', 'true', 'yes', 'on'
+                }
+                if not has_existing_snapshot:
+                    owner_count = int(
+                        conn.execute(
+                            'SELECT COUNT(*) FROM (SELECT DISTINCT file_id, symbol_id FROM ci_passages)'
+                        ).fetchone()[0]
+                    )
+                    marker = _progressive_marker(root)
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(
+                        json.dumps({'mode': 'on_demand', 'generation': generation(conn)}),
+                        encoding='utf-8',
+                    )
+                    spawned = _spawn_background_contextual_prepare(root) if want_bg else False
+                    if progress:
+                        if spawned:
+                            progress(
+                                "Phase 1 ready (static + BM25F). Full contextual embeddings are completing in the background."
+                            )
+                        else:
+                            progress(
+                                "Ready (static + BM25F + on-demand contextual cascade). "
+                                "Run `ken retrieval prepare --wait` to precompute full-repo contextual vectors."
+                            )
+                    return {
+                        'indexed_files': files,
+                        'owners': owner_count,
+                        'profile_version': default_best_profile(words, context_probe).fingerprint,
+                        'contextual_mode': 'background' if spawned else 'on_demand',
+                    }
         if progress:
             progress("Loading the pinned search models.")
         resources = default_resources()
@@ -227,46 +320,9 @@ def prepare_best(conn: sqlite3.Connection, root: Path, *,
             progress("Checking source projections and reusable lexical vectors.")
         _projection(conn, root, resources)
         if background_contextual and not resources.context.uses_gpu:
-            ctx_dir = root / '.ken' / 'search-context'
-            snapshots_dir = ctx_dir / 'snapshots'
-            has_existing_context = (
-                (ctx_dir / 'vectors.db').is_file()
-                or (
-                    snapshots_dir.is_dir()
-                    and any(
-                        not path.parent.name.startswith('prepare-')
-                        for path in snapshots_dir.glob('*/manifest.json')
-                    )
-                )
-            )
-            if not has_existing_context:
-                owner_count = int(
-                    conn.execute(
-                        'SELECT COUNT(*) FROM (SELECT DISTINCT file_id, symbol_id FROM ci_passages)'
-                    ).fetchone()[0]
-                )
-                marker = _progressive_marker(root)
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(
-                    json.dumps({'mode': 'progressive', 'generation': generation(conn)}),
-                    encoding='utf-8',
-                )
-                spawned = _spawn_background_contextual_prepare(root)
-                if progress:
-                    if spawned:
-                        progress(
-                            "Phase 1 ready (static + BM25F). Full contextual embeddings are completing in the background."
-                        )
-                    else:
-                        progress(
-                            "Phase 1 ready (static + BM25F). Run `ken retrieval prepare --wait` to precompute full contextual embeddings."
-                        )
-                return {
-                    'indexed_files': files,
-                    'owners': owner_count,
-                    'profile_version': resources.profile.fingerprint,
-                    'contextual_mode': 'background' if spawned else 'on_demand',
-                }
+            want_bg = os.environ.get('KEN_BACKGROUND_CONTEXTUAL', '').strip().lower() in {
+                '1', 'true', 'yes', 'on'
+            }
             with retrieval_snapshot(conn):
                 owners_map = owner_passages(conn)
                 catalog = _source_catalog(conn, root, owners_map)
@@ -288,10 +344,10 @@ def prepare_best(conn: sqlite3.Connection, root: Path, *,
                 marker = _progressive_marker(root)
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.write_text(
-                    json.dumps({'mode': 'progressive', 'generation': generation(conn)}),
+                    json.dumps({'mode': 'on_demand', 'generation': generation(conn)}),
                     encoding='utf-8',
                 )
-                spawned = _spawn_background_contextual_prepare(root)
+                spawned = _spawn_background_contextual_prepare(root) if want_bg else False
                 if progress:
                     if spawned:
                         progress(
@@ -299,7 +355,8 @@ def prepare_best(conn: sqlite3.Connection, root: Path, *,
                         )
                     else:
                         progress(
-                            "Phase 1 ready (static + BM25F). Run `ken retrieval prepare --wait` to precompute full contextual embeddings."
+                            "Ready (static + BM25F + on-demand contextual cascade). "
+                            "Run `ken retrieval prepare --wait` to precompute full-repo contextual vectors."
                         )
                 return {
                     'indexed_files': files,
