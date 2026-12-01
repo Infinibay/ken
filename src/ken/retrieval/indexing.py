@@ -77,14 +77,31 @@ class ProjectionIndexer:
         return PassagePolicy(self.profile.max_tokens, self.token_count, source_policy_key(self.profile)[1])
 
     def prepare(self, files: list[list[Passage]]) -> list[PreparedProjection]:
-        from ken.retrieval.representations import bounded_passage_texts, encode_texts
+        from ken.retrieval.representations import (
+            _bounded_and_composed_static_views,
+            _registered_compositional_static,
+            bounded_passage_texts,
+            encode_texts,
+        )
         flat = [p for passages in files for p in passages]
-        views = {}
-        for view in ("identity", "behavior"):
-            encoder = self.encoder(view)
-            texts = bounded_passage_texts(flat, view, self.profile, encoder)
-            by_text = encode_texts(self.conn, view, self.profile.vector_revision(view), texts, encoder)
-            views[view] = (texts, [by_text[text] for text in texts])
+        id_enc = self.encoder("identity")
+        beh_enc = self.encoder("behavior")
+        reg_id = _registered_compositional_static(id_enc)
+        reg_beh = _registered_compositional_static(beh_enc)
+        if (
+            flat
+            and reg_id is not None
+            and reg_id is reg_beh
+            and self.profile.identity.sequence_length <= 512
+            and self.profile.behavior.sequence_length <= 512
+        ):
+            views = _bounded_and_composed_static_views(flat, self.profile, reg_id)
+        else:
+            views = {}
+            for view, encoder in (("identity", id_enc), ("behavior", beh_enc)):
+                texts = bounded_passage_texts(flat, view, self.profile, encoder)
+                by_text = encode_texts(self.conn, view, self.profile.vector_revision(view), texts, encoder)
+                views[view] = (texts, [by_text[text] for text in texts])
         prepared, start = [], 0
         for passages in files:
             end = start + len(passages)

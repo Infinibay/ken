@@ -31,6 +31,7 @@ its lazy embedder so live edits get embeddings on the spot.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -57,6 +58,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ken.retrieval.passages import PassagePolicy
     from ken.retrieval.indexing import PreparedProjection
     from ken.retrieval.profile import Encoder, RetrievalProfile
+    from ken.retrieval.storage import PreparedPassageRecord
 
 logger = logging.getLogger("ken.indexer")
 
@@ -168,6 +170,51 @@ def _parse_job(job: tuple[str, str, bytes]):
         return None
 
 
+def _parse_and_prepare_job(job: tuple[str, str, bytes, int | None]):
+    """Parse one file and optionally extract/prepare lexical passages in a worker process."""
+    language, rel_posix, data, lexical_max_tokens = job
+    parsed = _parse_job((language, rel_posix, data))
+    if parsed is None:
+        return None
+    # Canonical persistence includes scopes that compact outlines omit.
+    known = {(s.kind, s.qualname, s.line_start) for s in parsed.symbols}
+    for scope in parsed.scopes:
+        s = scope.symbol
+        if (s.kind, s.qualname, s.line_start) not in known:
+            parsed.symbols.append(s)
+            known.add((s.kind, s.qualname, s.line_start))
+    parsed.symbols.sort(key=lambda s: (s.line_start, -s.line_end))
+    source_sha256 = hashlib.sha256(data).hexdigest()
+    if lexical_max_tokens is None:
+        return (parsed, source_sha256, None, None)
+    from ken.retrieval.passages import PassagePolicy, extract_passages
+    from ken.retrieval.storage import prepare_passage_records
+
+    passages = extract_passages(
+        data, parsed, path=rel_posix, language=language or "text",
+        policy=PassagePolicy(max_tokens=lexical_max_tokens),
+    )
+    prepared = prepare_passage_records(passages)
+    return (parsed, source_sha256, passages, prepared)
+
+
+def _plain_prepare_job(job: tuple[str, bytes, int]):
+    """Extract and pre-tokenize passages for a plain-text file in a worker process."""
+    from ken.parsers.types import ParsedFile
+    from ken.retrieval.passages import PassagePolicy, extract_passages
+    from ken.retrieval.storage import prepare_passage_records
+
+    rel_posix, data, lexical_max_tokens = job
+    intent_texts = _plain_text_intents(rel_posix, data)
+    source_sha256 = hashlib.sha256(data).hexdigest()
+    passages = extract_passages(
+        data, ParsedFile(), path=rel_posix,
+        policy=PassagePolicy(max_tokens=lexical_max_tokens),
+    )
+    prepared = prepare_passage_records(passages)
+    return (intent_texts, source_sha256, passages, prepared)
+
+
 def _worker_count(n_files: int) -> int:
     """How many parser processes to run, or 0 for serial.
 
@@ -186,9 +233,8 @@ def _worker_count(n_files: int) -> int:
     cpus = os.cpu_count() or 1
     if cpus < 2:
         return 0
-    # Above eight the curve flattens (the pool spends its time on the pipe, not
-    # the parse) while every extra worker is another interpreter to start.
-    return min(8, cpus - 1, max(2, n_files // 32))
+    # Workers handle parsing, passage extraction, JSON encoding, and lexical tokenization.
+    return min(12, cpus - 1, max(2, n_files // 32))
 
 
 @dataclass
@@ -205,6 +251,7 @@ class _Pending:
     content_hash: bytes
     mtime_ns: int
     size_bytes: int = 0
+    is_new: bool = False
     stopwords: set[str] = field(default_factory=set)  # project-name tokens
     order: int = 0                        # position in the chunk, for progress
     parsed: object | None = None          # ParsedFile, for the parsed branch
@@ -218,6 +265,7 @@ class _Pending:
     #: both representations.
     blobs: dict[tuple, bytes] = field(default_factory=dict)
     passages: list["Passage"] = field(default_factory=list)
+    prepared_passages: list["PreparedPassageRecord"] | None = None
     source_sha256: str = ""
     retrieval_policy: "PassagePolicy | None" = None
     retrieval_projection: "PreparedProjection | None" = None
@@ -291,6 +339,27 @@ def index_files(
     stores = _open_stores(conn, project_root, embedder)
     cached_states = _preload_file_states(conn) if todo else {}
     now_ns = time.time_ns()
+    deferred_terms_index = False
+    disabled_fks_for_bulk = False
+    tuned_bulk_pragmas = False
+    if len(todo) >= _PARALLEL_MIN_FILES and not conn.in_transaction:
+        try:
+            conn.execute("PRAGMA cache_size = -131072")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA threads = 8")
+            tuned_bulk_pragmas = True
+            if conn.execute("SELECT 1 FROM ci_passage_terms LIMIT 1").fetchone() is None:
+                conn.execute("DROP INDEX IF EXISTS idx_ci_passage_terms_term")
+                deferred_terms_index = True
+                # Every file_id/symbol_id/passage_id inserted on this bulk initial load
+                # comes directly from INSERT ... RETURNING id within the same transaction,
+                # so skipping 3M+ per-row FK probes is exact and restored in finally:.
+                fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
+                if fk_row and int(fk_row[0]) == 1:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    disabled_fks_for_bulk = True
+        except sqlite3.OperationalError:
+            pass
     try:
         for start in range(0, len(todo), _EMBED_CHUNK_FILES):
             chunk = todo[start : start + _EMBED_CHUNK_FILES]
@@ -340,6 +409,18 @@ def index_files(
                 for _order, rel_posix, status in sorted(events):
                     on_progress(rel_posix, status)
     finally:
+        if deferred_terms_index:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ci_passage_terms_term "
+                "ON ci_passage_terms(term,passage_id)"
+            )
+        if disabled_fks_for_bulk:
+            conn.execute("PRAGMA foreign_keys = ON")
+        if tuned_bulk_pragmas:
+            try:
+                conn.execute("PRAGMA cache_size = -16384")
+            except sqlite3.OperationalError:
+                pass
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         if stores is not None:
@@ -459,6 +540,24 @@ def _parse_all(jobs: list[tuple[str, str, bytes]], pool) -> list:
         return [_parse_job(job) for job in jobs]
 
 
+def _parse_and_prepare_all(jobs: list[tuple[str, str, bytes, int | None]], pool) -> list:
+    if pool is None or not jobs:
+        return [_parse_and_prepare_job(job) for job in jobs]
+    try:
+        return list(pool.map(_parse_and_prepare_job, jobs, chunksize=8))
+    except Exception:
+        return [_parse_and_prepare_job(job) for job in jobs]
+
+
+def _prepare_plain_all(jobs: list[tuple[str, bytes, int]], pool) -> list:
+    if pool is None or len(jobs) < 8:
+        return [_plain_prepare_job(job) for job in jobs]
+    try:
+        return list(pool.map(_plain_prepare_job, jobs, chunksize=8))
+    except Exception:
+        return [_plain_prepare_job(job) for job in jobs]
+
+
 def _prepare_chunk(
     conn: sqlite3.Connection,
     project_root: Path,
@@ -494,16 +593,25 @@ def _prepare_chunk(
         embed_symbol_text,
     )
     from ken.parsers.types import ParsedFile
-    from ken.retrieval.passages import EXTRACTOR_VERSION, PassagePolicy, extract_passages
+    from ken.retrieval.passages import (
+        EXTRACTOR_VERSION,
+        PassagePolicy,
+        extract_passages,
+        lexical_token_count,
+    )
 
     policy = retrieval_policy or PassagePolicy()
     expected_policy = (EXTRACTOR_VERSION, policy.tokenizer_version, policy.max_tokens)
+    use_worker_passages = policy.count_tokens is lexical_token_count
+    lexical_max_tokens = policy.max_tokens if use_worker_passages else None
     need_embedding = embedder is not None
     safe_mtime_cutoff = (now_ns if now_ns is not None else time.time_ns()) - _MTIME_SAFETY_NS
 
     pending: list[_Pending] = []
-    jobs: list[tuple[str, str, bytes]] = []
+    jobs: list[tuple[str, str, bytes, int | None]] = []
     awaiting: list[_Pending] = []
+    plain_jobs: list[tuple[str, bytes, int]] = []
+    plain_awaiting: list[_Pending] = []
     for order, rel in enumerate(chunk):
         stats.visited += 1
         rel_posix = rel.as_posix()
@@ -520,6 +628,7 @@ def _prepare_chunk(
             continue
 
         cached = cached_states.get(rel_posix) if cached_states is not None else None
+        is_new = cached_states is not None and cached is None
         if (
             cached is not None
             and st.st_mtime_ns == cached.mtime
@@ -562,6 +671,23 @@ def _prepare_chunk(
                 embed_only.append(_build_embed_only(conn, file_row, rel_posix, order))
                 continue
 
+            if lexical_max_tokens is not None and pool is not None:
+                plain_jobs.append((rel_posix, data, lexical_max_tokens))
+                plain_awaiting.append(
+                    _Pending(
+                        rel=rel_posix,
+                        language=None,
+                        content_hash=content_hash,
+                        mtime_ns=st.st_mtime_ns,
+                        size_bytes=st.st_size,
+                        is_new=is_new,
+                        stopwords=stopwords or set(),
+                        order=order,
+                        retrieval_policy=retrieval_policy,
+                    )
+                )
+                continue
+
             intent_texts = _plain_text_intents(rel_posix, data)
             item = _Pending(
                 rel=rel_posix,
@@ -569,6 +695,7 @@ def _prepare_chunk(
                 content_hash=content_hash,
                 mtime_ns=st.st_mtime_ns,
                 size_bytes=st.st_size,
+                is_new=is_new,
                 stopwords=stopwords or set(),
                 order=order,
                 intent_texts=intent_texts,
@@ -625,7 +752,7 @@ def _prepare_chunk(
         # Queued rather than parsed: the whole chunk goes through the pool in
         # one call below, so the workers stay busy instead of being handed one
         # file at a time.
-        jobs.append((language, rel_posix, data))
+        jobs.append((language, rel_posix, data, lexical_max_tokens))
         awaiting.append(
             _Pending(
                 rel=rel_posix,
@@ -633,31 +760,47 @@ def _prepare_chunk(
                 content_hash=content_hash,
                 mtime_ns=st.st_mtime_ns,
                 size_bytes=st.st_size,
+                is_new=is_new,
                 stopwords=stopwords or set(),
                 order=order,
                 retrieval_policy=retrieval_policy,
             )
         )
 
+    if plain_awaiting:
+        for item, res in zip(plain_awaiting, _prepare_plain_all(plain_jobs, pool)):
+            intent_texts, source_sha256, passages, prepared = res
+            item.intent_texts = intent_texts
+            item.source_sha256 = source_sha256
+            item.passages = passages
+            item.prepared_passages = prepared
+            if embedder is not None:
+                stem = Path(item.rel).stem
+                item.texts.append(embed_file_text(None, stem, intent_texts[:1]))
+                item.slots.append(("file",))
+                for i, text in enumerate(intent_texts):
+                    item.texts.append(embed_intent_text("plain_text", text))
+                    item.slots.append(("plain_intent", i))
+            pending.append(item)
+
     if not awaiting:
         return pending
-    for item, parsed, job in zip(awaiting, _parse_all(jobs, pool), jobs):
-        if parsed is None:
+    for item, result, job in zip(awaiting, _parse_and_prepare_all(jobs, pool), jobs):
+        if result is None:
             stats.skipped_io_error += 1
             events.append((item.order, item.rel, "skipped:parse_error"))
             continue
-        # Canonical persistence includes scopes that compact outlines omit.
-        known = {(s.kind, s.qualname, s.line_start) for s in parsed.symbols}
-        for scope in parsed.scopes:
-            s = scope.symbol
-            if (s.kind, s.qualname, s.line_start) not in known:
-                parsed.symbols.append(s)
-                known.add((s.kind, s.qualname, s.line_start))
-        parsed.symbols.sort(key=lambda s: (s.line_start, -s.line_end))
+        parsed, source_sha256, passages, prepared = result
         item.parsed = parsed
-        item.source_sha256 = hashlib.sha256(job[2]).hexdigest()
-        item.passages = extract_passages(job[2], parsed, path=item.rel,
-            language=item.language or "text", policy=retrieval_policy)
+        item.source_sha256 = source_sha256
+        if passages is not None:
+            item.passages = passages
+            item.prepared_passages = prepared
+        else:
+            item.passages = extract_passages(
+                job[2], parsed, path=item.rel,
+                language=item.language or "text", policy=retrieval_policy,
+            )
         if embedder is not None:
             for i, s in enumerate(parsed.symbols):
                 item.texts.append(embed_symbol_text(s.kind, s.name, s.docstring))
@@ -937,19 +1080,23 @@ def _write_pending(
     events: list[tuple[int, str, str]],
     stores: "_Stores | None" = None,
 ) -> None:
-    """One transaction per file, as before — chunking changed when vectors are
-    computed, not how durably a file lands."""
-    for item in pending:
-        if item.language is None:
-            _write_plain(conn, item, stores)
-            stats.skipped_no_lang += 1
-            events.append((item.order, item.rel, "indexed:noparse"))
-        else:
-            _write_parsed(conn, item, stores)
-            stats.parsed += 1
-            stats.symbols += len(item.parsed.symbols)
-            stats.imports += len(item.parsed.imports)
-            events.append((item.order, item.rel, "indexed"))
+    """Persist one chunk atomically in a single ``BEGIN IMMEDIATE`` transaction."""
+    if not pending:
+        return
+    from ken.vectors import immediate
+
+    with immediate(conn):
+        for item in pending:
+            if item.language is None:
+                _write_plain(conn, item, stores)
+                stats.skipped_no_lang += 1
+                events.append((item.order, item.rel, "indexed:noparse"))
+            else:
+                _write_parsed(conn, item, stores)
+                stats.parsed += 1
+                stats.symbols += len(item.parsed.symbols)
+                stats.imports += len(item.parsed.imports)
+                events.append((item.order, item.rel, "indexed"))
 
 
 class _Stores:
@@ -1033,30 +1180,39 @@ def _write_plain(
             symbol_count=0,
             embedding=None if stores else item.blobs.get(("file",)),
         )
-        _write_file_tokens(conn, file_id, item.rel, item.stopwords)
-        # These fire the slot-freeing triggers, so allocation below can reuse
-        # what this file gave back instead of growing the store on every edit.
-        conn.execute("DELETE FROM ci_symbols WHERE file_id = ?", (file_id,))
-        conn.execute("DELETE FROM ci_imports WHERE from_file_id = ?", (file_id,))
-        conn.execute("DELETE FROM ci_intent_sources WHERE file_id = ?", (file_id,))
-        _store_file_vector(conn, stores, file_id, item)
+        _write_file_tokens(conn, file_id, item.rel, item.stopwords, known_new=item.is_new)
+        if not item.is_new:
+            # These fire the slot-freeing triggers, so allocation below can reuse
+            # what this file gave back instead of growing the store on every edit.
+            conn.execute("DELETE FROM ci_symbols WHERE file_id = ?", (file_id,))
+            conn.execute("DELETE FROM ci_imports WHERE from_file_id = ?", (file_id,))
+            conn.execute("DELETE FROM ci_intent_sources WHERE file_id = ?", (file_id,))
+        _store_file_vector(conn, stores, file_id, item, known_new=item.is_new)
 
         intents = list(enumerate(item.intent_texts or ()))
-        intent_slots = _store_vectors(
-            conn, stores, "ci_intent_sources",
-            [item.vecs.get(("plain_intent", i)) for i, _ in intents],
-        )
-        for pos, (i, intent_text) in enumerate(intents):
-            _insert_file_intent_source(
-                conn,
-                file_id,
-                source_kind="plain_text",
-                text=intent_text,
-                embedding=None if stores else item.blobs.get(("plain_intent", i)),
-                weight=0.55,
-                vec_slot=intent_slots[pos],
+        if intents:
+            intent_slots = _store_vectors(
+                conn, stores, "ci_intent_sources",
+                [item.vecs.get(("plain_intent", i)) for i, _ in intents],
             )
-        _write_retrieval(conn, file_id, item)
+            now_ms = int(time.time() * 1000)
+            conn.executemany(
+                "INSERT INTO ci_intent_sources(file_id, source_kind, text, embedding, vec_slot, weight, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        file_id,
+                        "plain_text",
+                        intent_text,
+                        None if stores else item.blobs.get(("plain_intent", i)),
+                        intent_slots[pos],
+                        0.55,
+                        now_ms,
+                    )
+                    for pos, (i, intent_text) in enumerate(intents)
+                ],
+            )
+        _write_retrieval(conn, file_id, item, symbols_by_key={})
 
 
 def _write_parsed(
@@ -1075,16 +1231,17 @@ def _write_parsed(
             symbol_count=len(parsed.symbols),
             embedding=None if stores else item.blobs.get(("file",)),
         )
-        _write_file_tokens(conn, file_id, item.rel, item.stopwords)
-        # Wipe and re-insert symbols/imports for this file. Cheap:
-        # CASCADE drops references too, and the file's symbols are
-        # bounded. The deletes also return this file's vector slots to the free
-        # list via trigger, which is what keeps a re-indexed file reusing its own
-        # slots rather than consuming fresh ones on every save.
-        conn.execute("DELETE FROM ci_symbols WHERE file_id = ?", (file_id,))
-        conn.execute("DELETE FROM ci_imports WHERE from_file_id = ?", (file_id,))
-        conn.execute("DELETE FROM ci_intent_sources WHERE file_id = ?", (file_id,))
-        _store_file_vector(conn, stores, file_id, item)
+        _write_file_tokens(conn, file_id, item.rel, item.stopwords, known_new=item.is_new)
+        if not item.is_new:
+            # Wipe and re-insert symbols/imports for this file. Cheap:
+            # CASCADE drops references too, and the file's symbols are
+            # bounded. The deletes also return this file's vector slots to the free
+            # list via trigger, which is what keeps a re-indexed file reusing its own
+            # slots rather than consuming fresh ones on every save.
+            conn.execute("DELETE FROM ci_symbols WHERE file_id = ?", (file_id,))
+            conn.execute("DELETE FROM ci_imports WHERE from_file_id = ?", (file_id,))
+            conn.execute("DELETE FROM ci_intent_sources WHERE file_id = ?", (file_id,))
+        _store_file_vector(conn, stores, file_id, item, known_new=item.is_new)
 
         # Every vector this file contributes to a space is allocated and written
         # in one go: one allocation query and one write call per space per file,
@@ -1100,6 +1257,7 @@ def _write_parsed(
         intent_vecs.extend(item.vecs.get(("symbol_doc", i)) for i in doc_positions)
         intent_slots = _store_vectors(conn, stores, "ci_intent_sources", intent_vecs)
         intent_iter = iter(intent_slots)
+        now_ms = int(time.time() * 1000)
 
         if parsed.docstring:
             _insert_file_intent_source(
@@ -1110,10 +1268,9 @@ def _write_parsed(
                 embedding=None if stores else item.blobs.get(("module_doc",)),
                 vec_slot=next(intent_iter),
             )
-        for i, s in enumerate(parsed.symbols):
-            cur = conn.execute(
-                "INSERT INTO ci_symbols(file_id, kind, name, qualname, line_start, line_end, docstring, embedding, vec_slot) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        symbols_by_key: dict[tuple[str, str | None, int, int], int] = {}
+        if parsed.symbols:
+            sym_rows = [
                 (
                     file_id,
                     s.kind,
@@ -1124,41 +1281,83 @@ def _write_parsed(
                     s.docstring,
                     None if stores else item.blobs.get(("symbol", i)),
                     symbol_slots[i],
-                ),
-            )
-            _write_symbol_tokens(
-                conn, int(cur.lastrowid), s.kind, s.qualname, s.name, item.stopwords
-            )
-            if s.docstring:
-                _insert_symbol_intent_source(
-                    conn,
-                    file_id,
-                    int(cur.lastrowid),
-                    vec_slot=next(intent_iter),
-                    source_kind="symbol_docstring",
-                    text=s.docstring,
-                    embedding=None if stores else item.blobs.get(("symbol_doc", i)),
+                )
+                for i, s in enumerate(parsed.symbols)
+            ]
+            chain = itertools.chain.from_iterable
+            cur = conn.cursor()
+            cur.row_factory = None
+            sym_ids: list[int] = []
+            for start in range(0, len(sym_rows), 500):
+                batch = sym_rows[start : start + 500]
+                sql = (
+                    "INSERT INTO ci_symbols(file_id, kind, name, qualname, line_start, line_end, "
+                    "docstring, embedding, vec_slot) VALUES "
+                    + ",".join("(?,?,?,?,?,?,?,?,?)" for _ in range(len(batch)))
+                    + " RETURNING id"
+                )
+                sym_ids.extend(int(r[0]) for r in cur.execute(sql, tuple(chain(batch))).fetchall())
+            tok_rows: list[tuple[str, int, int]] = []
+            sym_intent_rows: list[tuple] = []
+            for i, (s, sym_id) in enumerate(zip(parsed.symbols, sym_ids, strict=True)):
+                symbols_by_key[(s.kind, s.qualname, s.line_start, s.line_end)] = sym_id
+                for tok in symbol_tokens(s.kind, s.qualname, s.name, extra_stopwords=item.stopwords):
+                    tok_rows.append((tok, KIND_SYMBOL, sym_id))
+                if s.docstring:
+                    sym_intent_rows.append((
+                        file_id,
+                        sym_id,
+                        "symbol_docstring",
+                        s.docstring,
+                        None if stores else item.blobs.get(("symbol_doc", i)),
+                        next(intent_iter),
+                        now_ms,
+                    ))
+            if tok_rows:
+                tok_rows.sort()
+                conn.executemany(
+                    "INSERT OR IGNORE INTO ci_name_tokens(token, kind, row_id) VALUES (?, ?, ?)",
+                    tok_rows,
+                )
+            if sym_intent_rows:
+                conn.executemany(
+                    "INSERT INTO ci_intent_sources(file_id, symbol_id, source_kind, text, embedding, vec_slot, weight, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1.0, ?)",
+                    sym_intent_rows,
                 )
         if parsed.imports:
             conn.executemany(
                 "INSERT INTO ci_imports(from_file_id, to_module, line) VALUES (?, ?, ?)",
                 [(file_id, imp.module, imp.line) for imp in parsed.imports],
             )
-        _write_retrieval(conn, file_id, item)
+        _write_retrieval(conn, file_id, item, symbols_by_key=symbols_by_key)
 
 
-def _write_retrieval(conn: sqlite3.Connection, file_id: int, item: _Pending) -> None:
+def _write_retrieval(
+    conn: sqlite3.Connection,
+    file_id: int,
+    item: _Pending,
+    *,
+    symbols_by_key: Mapping[tuple[str, str | None, int, int], int] | None = None,
+) -> None:
     from ken.retrieval import storage
     from ken.retrieval.embedding_store import reclaim_embeddings
     retired = []
-    if item.retrieval_projection is not None:
+    if item.retrieval_projection is not None and not item.is_new:
         retired = [row[0] for row in conn.execute("SELECT DISTINCT v.embedding_id "
             "FROM ci_passage_vectors v JOIN ci_passages p ON p.id=v.passage_id WHERE p.file_id=?", (file_id,))]
-    passage_ids = storage.replace_file_passages(conn, file_id, item.passages,
-        source_hash=item.source_sha256, policy=item.retrieval_policy)
+    passage_ids = storage.replace_file_passages(
+        conn, file_id, item.passages,
+        source_hash=item.source_sha256,
+        policy=item.retrieval_policy,
+        prepared=item.prepared_passages,
+        known_new=item.is_new,
+        symbols_by_key=symbols_by_key,
+    )
     if item.retrieval_projection is not None:
         item.retrieval_projection.publish(conn, passage_ids)
-        reclaim_embeddings(conn, retired)
+        if retired:
+            reclaim_embeddings(conn, retired)
 
 
 def _store_vectors(
@@ -1189,7 +1388,12 @@ def _store_vectors(
 
 
 def _store_file_vector(
-    conn: sqlite3.Connection, stores: "_Stores | None", file_id: int, item: _Pending
+    conn: sqlite3.Connection,
+    stores: "_Stores | None",
+    file_id: int,
+    item: _Pending,
+    *,
+    known_new: bool = False,
 ) -> None:
     """The file's own vector, which reuses the row's existing slot if it has one."""
     if stores is None:
@@ -1197,13 +1401,22 @@ def _store_file_vector(
     vec = item.vecs.get(("file",))
     if vec is None:
         return
-    slot = _reuse_or_allocate_file_slot(conn, file_id)
+    slot = (
+        _take_slots(conn, "ci_files", 1)[0]
+        if known_new
+        else _reuse_or_allocate_file_slot(conn, file_id)
+    )
     stores["ci_files"].write([slot], vec)
     conn.execute("UPDATE ci_files SET vec_slot = ? WHERE id = ?", (slot, file_id))
 
 
 def _write_file_tokens(
-    conn: sqlite3.Connection, file_id: int, rel: str, stopwords: set[str]
+    conn: sqlite3.Connection,
+    file_id: int,
+    rel: str,
+    stopwords: set[str],
+    *,
+    known_new: bool = False,
 ) -> None:
     """Refresh a file's name-token postings.
 
@@ -1212,14 +1425,15 @@ def _write_file_tokens(
     away. Symbols need no such call: they are deleted and re-inserted on every
     content change, so the trigger sweeps their postings for free.
     """
-    conn.execute(
-        "DELETE FROM ci_name_tokens WHERE kind = ? AND row_id = ?", (KIND_FILE, file_id)
-    )
+    if not known_new:
+        conn.execute(
+            "DELETE FROM ci_name_tokens WHERE kind = ? AND row_id = ?", (KIND_FILE, file_id)
+        )
     tokens = file_tokens(rel, extra_stopwords=stopwords)
     if tokens:
         conn.executemany(
             "INSERT OR IGNORE INTO ci_name_tokens(token, kind, row_id) VALUES (?, ?, ?)",
-            [(t, KIND_FILE, file_id) for t in tokens],
+            [(t, KIND_FILE, file_id) for t in sorted(tokens)],
         )
 
 

@@ -2,14 +2,108 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import sqlite3
-from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from ken.retrieval.model import EntityKey, Passage, Span
 from ken.retrieval.passages import EXTRACTOR_VERSION, PassagePolicy
-from ken.retrieval.tokenization import code_tokens
+from ken.retrieval.tokenization import code_token_counts
+
+
+_SQLITE_MULTIROW_BATCH = 500
+_TERMS_MULTIROW_BATCH = 1000
+
+
+@dataclass(frozen=True)
+class PreparedPassageRecord:
+    """Pre-tokenized, serialized passage payload ready for bulk SQLite insertion."""
+
+    symbol_key: tuple[str, str, int, int] | None
+    line_start: int
+    line_end: int
+    fields_json: str
+    role: str
+    split_reason: str | None
+    implementation_start_line: int | None
+    source_hash: str
+    lengths: tuple[tuple[str, int], ...]
+    terms: tuple[tuple[str, str, int], ...]
+
+
+def prepare_passage_records(passages: Sequence[Passage]) -> list[PreparedPassageRecord]:
+    """Serialize fields and compute sorted lexical term counts outside SQLite writes.
+
+    Field strings other than ``body`` (``path``, ``identity``, ``signature``,
+    ``documentation``) repeat verbatim across passages of the same symbol/file,
+    so a per-call cache avoids redundant tokenization.
+    """
+    field_cache: dict[str, tuple[int, list[tuple[str, int]]]] = {}
+    records: list[PreparedPassageRecord] = []
+    dumps = json.dumps
+    for p in passages:
+        symbol_key = (
+            (p.entity.kind, p.entity.qualname, p.entity_span.start_line, p.entity_span.end_line)
+            if p.entity.qualname is not None
+            else None
+        )
+        # Sort field names so (passage_id, field, term) inserts append at the right
+        # edge of the WITHOUT ROWID primary B-tree.
+        lengths: list[tuple[str, int]] = []
+        terms: list[tuple[str, str, int]] = []
+        for name in sorted(p.fields):
+            text = p.fields[name]
+            if name != "body":
+                cached = field_cache.get(text)
+                if cached is None:
+                    cached = code_token_counts(text)
+                    field_cache[text] = cached
+                total, pairs = cached
+            else:
+                total, pairs = code_token_counts(text)
+            lengths.append((name, total))
+            for term, tf in pairs:
+                terms.append((name, term, tf))
+        records.append(
+            PreparedPassageRecord(
+                symbol_key=symbol_key,
+                line_start=p.span.start_line,
+                line_end=p.span.end_line,
+                fields_json=dumps(p.fields, ensure_ascii=False, separators=(",", ":")),
+                role=p.role,
+                split_reason=p.split_reason,
+                implementation_start_line=p.implementation_start_line,
+                source_hash=p.source_hash,
+                lengths=tuple(lengths),
+                terms=tuple(terms),
+            )
+        )
+    return records
+
+
+def _insert_many_rows(
+    conn: sqlite3.Connection,
+    sql_prefix: str,
+    placeholder: str,
+    rows: Sequence[tuple],
+    batch_size: int = _SQLITE_MULTIROW_BATCH,
+) -> None:
+    """Insert *rows* via multi-row ``VALUES`` statements to amortize SQLite VM overhead."""
+    n = len(rows)
+    if not n:
+        return
+    chain = itertools.chain.from_iterable
+    full_end = (n // batch_size) * batch_size
+    if full_end:
+        sql_full = sql_prefix + ",".join(placeholder for _ in range(batch_size))
+        for start in range(0, full_end, batch_size):
+            conn.execute(sql_full, tuple(chain(rows[start : start + batch_size])))
+    if full_end < n:
+        rem = rows[full_end:]
+        sql_rem = sql_prefix + ",".join(placeholder for _ in range(len(rem)))
+        conn.execute(sql_rem, tuple(chain(rem)))
 
 
 def generation(conn: sqlite3.Connection) -> int:
@@ -20,52 +114,85 @@ def generation(conn: sqlite3.Connection) -> int:
 def replace_file_passages(conn: sqlite3.Connection, file_id: int,
                           passages: list[Passage], generation_id: int | None = None, *,
                           source_hash: str | None = None,
-                          policy: PassagePolicy | None = None) -> list[int]:
+                          policy: PassagePolicy | None = None,
+                          prepared: Sequence[PreparedPassageRecord] | None = None,
+                          known_new: bool = False,
+                          symbols_by_key: Mapping[tuple[str, str, int, int], int] | None = None) -> list[int]:
     """Publish inside the caller's transaction; never commit a partial file."""
     if not conn.in_transaction:
         raise ValueError("passage replacement requires the file transaction")
     policy = policy or PassagePolicy()
-    symbols = {(r["kind"], r["qualname"], r["line_start"], r["line_end"]): r["id"]
-               for r in conn.execute("SELECT * FROM ci_symbols WHERE file_id=?", (file_id,))}
-    conn.execute("DELETE FROM ci_passages WHERE file_id=?", (file_id,))
-    ids = []
+    records = list(prepared) if prepared is not None else prepare_passage_records(passages)
+    if symbols_by_key is not None:
+        symbols: Mapping[tuple[str, str, int, int], int] = symbols_by_key
+    elif any(rec.symbol_key is not None for rec in records):
+        cur = conn.cursor()
+        cur.row_factory = None
+        symbols = {
+            (r[1], r[2], r[3], r[4]): r[0]
+            for r in cur.execute(
+                "SELECT id, kind, qualname, line_start, line_end FROM ci_symbols WHERE file_id=?",
+                (file_id,),
+            )
+        }
+    else:
+        symbols = {}
+    if not known_new:
+        conn.execute("DELETE FROM ci_passages WHERE file_id=?", (file_id,))
+    ids: list[int] = []
+    passage_rows: list[tuple] = []
+    for rec in records:
+        symbol_id = None
+        if rec.symbol_key is not None:
+            if rec.symbol_key not in symbols:
+                raise ValueError(f"passage has no canonical symbol: {rec.symbol_key[1]}")
+            symbol_id = symbols[rec.symbol_key]
+        passage_rows.append((
+            file_id, symbol_id, rec.line_start, rec.line_end,
+            rec.fields_json, rec.role, rec.split_reason, rec.implementation_start_line,
+        ))
+    if passage_rows:
+        chain = itertools.chain.from_iterable
+        cur = conn.cursor()
+        cur.row_factory = None
+        # 8 params/row -> 500 rows = 4,000 params (well under SQLite's 32,766 limit).
+        for start in range(0, len(passage_rows), _SQLITE_MULTIROW_BATCH):
+            batch = passage_rows[start : start + _SQLITE_MULTIROW_BATCH]
+            sql = (
+                "INSERT INTO ci_passages(file_id,symbol_id,line_start,line_end,fields_json,"
+                "role,split_reason,implementation_start_line) VALUES "
+                + ",".join("(?,?,?,?,?,?,?,?)" for _ in range(len(batch)))
+                + " RETURNING id"
+            )
+            returned = [int(r[0]) for r in cur.execute(sql, tuple(chain(batch))).fetchall()]
+            if len(returned) != len(batch):
+                raise RuntimeError("source passage insert did not return its identity")
+            ids.extend(returned)
     length_rows: list[tuple[int, str, int]] = []
     term_rows: list[tuple[int, str, str, int]] = []
-    for p in passages:
-        symbol_id = None
-        if p.entity.qualname is not None:
-            key = (p.entity.kind, p.entity.qualname, p.entity_span.start_line, p.entity_span.end_line)
-            if key not in symbols:
-                raise ValueError(f"passage has no canonical symbol: {p.entity.qualname}")
-            symbol_id = symbols[key]
-        cur = conn.execute(
-            "INSERT INTO ci_passages(file_id,symbol_id,line_start,line_end,fields_json,role,split_reason,implementation_start_line) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (file_id, symbol_id, p.span.start_line, p.span.end_line,
-             json.dumps(p.fields, ensure_ascii=False, separators=(",", ":")), p.role, p.split_reason,
-             p.implementation_start_line),
-        )
-        if cur.lastrowid is None:
-            raise RuntimeError("source passage insert did not return its identity")
-        passage_id = cur.lastrowid
-        ids.append(passage_id)
-        for name, text in p.fields.items():
-            counts = Counter(code_tokens(text))
-            length_rows.append((passage_id, name, sum(counts.values())))
-            for term, count in counts.items():
-                term_rows.append((passage_id, name, term, count))
+    for passage_id, rec in zip(ids, records, strict=True):
+        for field_name, length in rec.lengths:
+            length_rows.append((passage_id, field_name, length))
+        for field_name, term, tf in rec.terms:
+            term_rows.append((passage_id, field_name, term, tf))
     if length_rows:
-        conn.executemany(
-            "INSERT INTO ci_passage_lengths(passage_id,field,length) VALUES (?,?,?)",
+        _insert_many_rows(
+            conn,
+            "INSERT INTO ci_passage_lengths(passage_id,field,length) VALUES ",
+            "(?,?,?)",
             length_rows,
+            batch_size=_SQLITE_MULTIROW_BATCH,
         )
     if term_rows:
-        conn.executemany(
-            "INSERT INTO ci_passage_terms(passage_id,field,term,tf) VALUES (?,?,?,?)",
+        _insert_many_rows(
+            conn,
+            "INSERT INTO ci_passage_terms(passage_id,field,term,tf) VALUES ",
+            "(?,?,?,?)",
             term_rows,
+            batch_size=_TERMS_MULTIROW_BATCH,
         )
-    digest = source_hash or (passages[0].source_hash if passages else hashlib.sha256(b"").hexdigest())
-    if any(p.source_hash != digest for p in passages):
+    digest = source_hash or (records[0].source_hash if records else hashlib.sha256(b"").hexdigest())
+    if any(rec.source_hash != digest for rec in records):
         raise ValueError("mixed source generations in passage replacement")
     conn.execute(
         "INSERT INTO ci_retrieval_files(file_id,source_hash,extractor_version,tokenizer_version,max_tokens) "

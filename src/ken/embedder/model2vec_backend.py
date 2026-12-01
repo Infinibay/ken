@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from importlib import resources
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Callable, Mapping, cast
+from typing import Any, Callable, Mapping, Sequence, cast
 
 import numpy as np
 
@@ -20,6 +22,32 @@ from ken.retrieval.profile import EncoderSpec
 _TERM_CACHE_BYTES = 8 * 1024 * 1024
 _TERM_CACHE_ENTRIES = 8192
 _TERM_CACHE_OVERHEAD = 256
+
+
+def _detect_newline_compositional(tokenizer: Any) -> bool:
+    """True when the tokenizer splits on whitespace before independent WordPiece encoding.
+
+    By ``whitespace_pretok_append`` (``docs/proofs/EmbedReductions.lean``), such a
+    tokenizer is a monoid homomorphism across ``\\n`` boundaries.
+    """
+    to_str = getattr(tokenizer, "to_str", None)
+    if not callable(to_str):
+        return False
+    try:
+        cfg = json.loads(to_str())
+    except Exception:
+        return False
+    model_type = (cfg.get("model") or {}).get("type")
+    pretok_type = (cfg.get("pre_tokenizer") or {}).get("type")
+    if model_type not in ("WordPiece", "WordLevel"):
+        return False
+    return pretok_type in ("BertPreTokenizer", "Whitespace", "WhitespaceSplit")
+
+
+def _pool_worker_count(n_batches: int) -> int:
+    if n_batches <= 1:
+        return 1
+    return min(n_batches, 16, max(1, (os.cpu_count() or 1) // 2))
 
 
 def _cacheable_term(text: str) -> bool:
@@ -66,22 +94,158 @@ class RegisteredStaticEncoder:
         self._term_vectors: OrderedDict[str, np.ndarray] = OrderedDict()
         self._term_bytes = 0
         self._term_lock = threading.Lock()
+        self.is_newline_compositional = _detect_newline_compositional(self.model.tokenizer)
+        self._emb_f32: np.ndarray | None = None
+        self._pad_id: int = -1
+        self._unk_id: int | None = getattr(self.model, "unk_token_id", None)
+        self._median_token_length: int = int(getattr(self.model, "median_token_length", 7) or 7)
+        if (
+            getattr(self.model, "token_mapping", None) is None
+            and getattr(self.model, "weights", None) is None
+            and bool(getattr(self.model, "normalize", False))
+        ):
+            # Materialize a contiguous float32 lookup table with zeroed UNK and PAD rows.
+            # By `zero_row_annihilation` + `l2_direction_scale_invariant`
+            # (docs/proofs/EmbedReductions.lean), summing float32 rows and L2-normalizing
+            # avoids NumPy's scalar float16 reduction and Python-loop UNK filtering.
+            vocab_size, dim = self.model.embedding.shape
+            emb_f32 = np.empty((vocab_size + 1, dim), dtype=np.float32)
+            emb_f32[:vocab_size] = self.model.embedding
+            if self._unk_id is not None and 0 <= self._unk_id < vocab_size:
+                emb_f32[self._unk_id] = 0.0
+            emb_f32[vocab_size] = 0.0
+            self._emb_f32 = emb_f32
+            self._pad_id = vocab_size
+            self._native_encode = self.model.encode
+            self.model.encode = self._fast_encode
+
+    def encode_fast_encodings(self, texts: Sequence[str]) -> list[Any]:
+        """Run fast Rust batch tokenization without offset tracking."""
+        if not texts:
+            return []
+        encode_fast = getattr(self.model.tokenizer, "encode_batch_fast", None)
+        if encode_fast is not None:
+            return encode_fast(list(texts), add_special_tokens=False)
+        encode_batch = getattr(self.model.tokenizer, "encode_batch", None)
+        if encode_batch is not None:
+            return encode_batch(list(texts), add_special_tokens=False)
+        return self.model.tokenize(list(texts), max_length=None)
+
+    def pool_encodings_unnormalized(
+        self,
+        encodings: Sequence[Any],
+        *,
+        max_length: int | None = 512,
+    ) -> np.ndarray:
+        """Sum-pool pre-tokenized encodings into an unnormalized ``(N, dim)`` float32 matrix.
+
+        Requires ``self._emb_f32`` to be initialized. Lengths are read directly via
+        ``len(encoding)`` and sequences are sorted into small L3-resident mini-batches
+        padded with ``self._pad_id`` (whose row is identically zero).
+        """
+        emb_f32 = self._emb_f32
+        if emb_f32 is None:
+            raise RuntimeError("fast float32 table unavailable for this static model")
+        n = len(encodings)
+        dim = emb_f32.shape[1]
+        if n == 0:
+            return np.zeros((0, dim), dtype=np.float32)
+        pad_id = self._pad_id
+        unk_id = self._unk_id
+        lens = [len(e) for e in encodings]
+        sums = np.zeros((n, dim), dtype=np.float32)
+
+        def _extract_ids(enc: Any, length: int) -> list[int]:
+            ids = enc.ids
+            if max_length is not None and length > max_length:
+                if unk_id is not None:
+                    ids = [tid for tid in ids if tid != unk_id]
+                return ids[:max_length]
+            return ids
+
+        if n <= 64:
+            for row, (enc, length) in enumerate(zip(encodings, lens, strict=True)):
+                if length:
+                    ids = _extract_ids(enc, length)
+                    if ids:
+                        sums[row] = emb_f32[ids].sum(axis=0)
+            return sums
+
+        order = sorted(range(n), key=lens.__getitem__)
+        batches = [order[start : start + 64] for start in range(0, n, 64)]
+
+        def _pool_batch(idxs: list[int]) -> None:
+            raw_max = lens[idxs[-1]]
+            if raw_max == 0:
+                return
+            max_l = min(max_length, raw_max) if max_length is not None else raw_max
+            ids_2d = np.full((len(idxs), max_l), pad_id, dtype=np.intp)
+            for row, i in enumerate(idxs):
+                length = lens[i]
+                if not length:
+                    continue
+                ids = _extract_ids(encodings[i], length)
+                actual = len(ids)
+                if actual:
+                    ids_2d[row, :actual] = ids
+            sums[idxs] = emb_f32[ids_2d].sum(axis=1)
+
+        workers = _pool_worker_count(len(batches))
+        if workers <= 1:
+            for batch in batches:
+                _pool_batch(batch)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_pool_batch, batches))
+        return sums
+
+    @staticmethod
+    def normalize_sums(sums: np.ndarray) -> np.ndarray:
+        """L2-normalize unnormalized sum vectors in-place, preserving zero vectors."""
+        if not sums.size:
+            return sums
+        norms = np.linalg.norm(sums, axis=1, keepdims=True)
+        np.maximum(norms, 1e-32, out=norms)
+        sums /= norms
+        return sums
+
+    def _fast_encode(
+        self,
+        sentences: Sequence[str] | str,
+        show_progress_bar: bool = False,
+        max_length: int | None = 512,
+        batch_size: int = 1024,
+        use_multiprocessing: bool = False,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        if isinstance(sentences, str):
+            return self._fast_encode([sentences], max_length=max_length)[0]
+        if not sentences:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        if max_length is not None:
+            char_cap = max_length * self._median_token_length
+            trimmed = [s[:char_cap] if len(s) > char_cap else s for s in sentences]
+        else:
+            trimmed = list(sentences)
+        encodings = self.encode_fast_encodings(trimmed)
+        sums = self.pool_encodings_unnormalized(encodings, max_length=max_length)
+        return self.normalize_sums(sums)
 
     def token_count(self, text: str) -> int:
         encode = getattr(self.model.tokenizer, "encode", None)
         if encode is not None:
-            return len(encode(text, add_special_tokens=False).ids)
+            return len(encode(text, add_special_tokens=False))
         return len(self.model.tokenize([text], max_length=None)[0])
 
     def token_counts(self, texts: list[str]) -> list[int]:
         if not texts:
             return []
+        encode_fast = getattr(self.model.tokenizer, "encode_batch_fast", None)
+        if encode_fast is not None:
+            return [len(encoding) for encoding in encode_fast(texts, add_special_tokens=False)]
         encode_batch = getattr(self.model.tokenizer, "encode_batch", None)
         if encode_batch is not None:
-            return [
-                len(encoding.ids)
-                for encoding in encode_batch(texts, add_special_tokens=False)
-            ]
+            return [len(encoding) for encoding in encode_batch(texts, add_special_tokens=False)]
         return [len(ids) for ids in self.model.tokenize(texts, max_length=None)]
 
     def token_offsets(self, texts: list[str]) -> list[list[tuple[int, int]]]:
@@ -170,6 +334,10 @@ class Model2VecEmbedder:
     def registered(self) -> RegisteredStaticEncoder:
         """Verified pooling/runtime identity for the source-feature rankers."""
         return self._load()
+
+    @property
+    def is_newline_compositional(self) -> bool:
+        return self._load().is_newline_compositional
 
     @property
     def dim(self) -> int:

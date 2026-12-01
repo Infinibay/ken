@@ -47,7 +47,17 @@ def load_rank_models() -> tuple[NumericRanker, NumericRanker]:
 
 @lru_cache(maxsize=1)
 def default_resources() -> SearchResources:
-    static = Model2VecEmbedder(potion_assets())
+    from ken.embedder import POTION_MODEL, _singleton, _singleton_model
+
+    assets = potion_assets()
+    if (
+        _singleton_model == POTION_MODEL
+        and isinstance(_singleton, Model2VecEmbedder)
+        and _singleton.assets == assets
+    ):
+        static = _singleton
+    else:
+        static = Model2VecEmbedder(assets)
     words = static.registered
     context = ContextEncoder(code_context_model())
     native, piece = load_rank_models()

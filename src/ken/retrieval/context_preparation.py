@@ -390,7 +390,7 @@ def prepare_context(catalog: SourceCatalog, generation: int, encoder: ContextEnc
                     chunk_size = max(
                         _CACHE_BATCH,
                         gpu_chunk,
-                        passage_worker_count(len(missing_entries)) * 4,
+                        passage_worker_count(len(missing_entries)) * 16,
                     )
                     if uses_gpu:
                         # On GPU, keeping similar lengths in the same chunk minimizes batch padding.

@@ -33,8 +33,12 @@ def connect(db_path: Path) -> sqlite3.Connection:
       itself serialises journaling, but the Python wrapper would
       otherwise reject cross-thread use even when properly locked.
     """
+    is_fresh = not db_path.exists() or db_path.stat().st_size == 0
     conn = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    if is_fresh:
+        # Larger pages reduce B-tree depth and page splits for large posting tables.
+        conn.execute("PRAGMA page_size = 16384")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")

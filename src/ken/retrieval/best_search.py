@@ -127,7 +127,7 @@ def _prepared(conn: sqlite3.Connection, root: Path, resources: SearchResources, 
         resources.context,
         root / '.ken' / 'search-context',
         build=build,
-        eager_views=resources.context.uses_gpu,
+        eager_views=False,
         max_build_missing=max_build_missing,
         progress=progress,
     )
@@ -227,6 +227,46 @@ def prepare_best(conn: sqlite3.Connection, root: Path, *,
             progress("Checking source projections and reusable lexical vectors.")
         _projection(conn, root, resources)
         if background_contextual and not resources.context.uses_gpu:
+            ctx_dir = root / '.ken' / 'search-context'
+            snapshots_dir = ctx_dir / 'snapshots'
+            has_existing_context = (
+                (ctx_dir / 'vectors.db').is_file()
+                or (
+                    snapshots_dir.is_dir()
+                    and any(
+                        not path.parent.name.startswith('prepare-')
+                        for path in snapshots_dir.glob('*/manifest.json')
+                    )
+                )
+            )
+            if not has_existing_context:
+                owner_count = int(
+                    conn.execute(
+                        'SELECT COUNT(*) FROM (SELECT DISTINCT file_id, symbol_id FROM ci_passages)'
+                    ).fetchone()[0]
+                )
+                marker = _progressive_marker(root)
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(
+                    json.dumps({'mode': 'progressive', 'generation': generation(conn)}),
+                    encoding='utf-8',
+                )
+                spawned = _spawn_background_contextual_prepare(root)
+                if progress:
+                    if spawned:
+                        progress(
+                            "Phase 1 ready (static + BM25F). Full contextual embeddings are completing in the background."
+                        )
+                    else:
+                        progress(
+                            "Phase 1 ready (static + BM25F). Run `ken retrieval prepare --wait` to precompute full contextual embeddings."
+                        )
+                return {
+                    'indexed_files': files,
+                    'owners': owner_count,
+                    'profile_version': resources.profile.fingerprint,
+                    'contextual_mode': 'background' if spawned else 'on_demand',
+                }
             with retrieval_snapshot(conn):
                 owners_map = owner_passages(conn)
                 catalog = _source_catalog(conn, root, owners_map)

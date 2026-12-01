@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import sqlite3
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -58,7 +59,9 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
     prepared_hashes: list[str] = []
     unique_artifacts: dict[str, bytes] = {}
     if pids:
-        arrays: list[np.ndarray] = []
+        hash_cache: dict[str, str] = {}
+        unique_order: list[str] = []
+        unique_arrays: list[np.ndarray] = []
         for pid in pids:
             array = np.asarray(vectors[pid], dtype=np.float32)
             if array.ndim != 1 or not array.size:
@@ -66,26 +69,29 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
             if dimension is not None and array.size != dimension:
                 raise ValueError("mixed embedding dimensions")
             dimension = int(array.size)
-            arrays.append(array)
-        matrix = np.stack(arrays, axis=0)
+            text = texts[pid]
+            digest = hash_cache.get(text)
+            if digest is None:
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                hash_cache[text] = digest
+                unique_order.append(digest)
+                unique_arrays.append(array)
+            else:
+                # Still reject non-finite or zero duplicate vectors if caller passed inconsistent data.
+                if not np.isfinite(array).all() or float(np.dot(array, array)) <= 0.0:
+                    raise ValueError("embedding must be a finite, nonempty vector")
+            prepared_hashes.append(digest)
+        matrix = np.stack(unique_arrays, axis=0)
         if not np.isfinite(matrix).all():
             raise ValueError("embedding must be a finite, nonempty vector")
         norms = np.linalg.norm(matrix, axis=1)
         if not np.all(norms > 0):
             raise ValueError("embedding must have a positive norm")
         matrix = matrix / norms[:, None]
-        hash_cache: dict[str, str] = {}
-        for idx, pid in enumerate(pids):
-            text = texts[pid]
-            digest = hash_cache.get(text)
-            if digest is None:
-                digest = hashlib.sha256(text.encode()).hexdigest()
-                hash_cache[text] = digest
-            prepared_hashes.append(digest)
-            if digest not in unique_artifacts:
-                unique_artifacts[digest] = matrix[idx].tobytes()
-    for start in range(0, len(pids), 500):
-        batch = pids[start : start + 500]
+        for idx, digest in enumerate(unique_order):
+            unique_artifacts[digest] = matrix[idx].tobytes()
+    for start in range(0, len(pids), 4000):
+        batch = pids[start : start + 4000]
         found = conn.execute(
             "SELECT COUNT(*) FROM ci_passages WHERE id IN (" + ",".join("?" for _ in batch) + ")",
             batch,
@@ -106,32 +112,72 @@ def put_embeddings(conn: sqlite3.Connection, view: str, model_revision: str,
     ):
         raise IndexVersionError("model dimension changed; reindex with an immutable revision")
     if unique_artifacts:
-        conn.executemany(
-            "INSERT INTO ci_retrieval_embeddings(view,model_revision,text_hash,dimension,embedding) "
-            "VALUES (?,?,?,?,?) ON CONFLICT(view,model_revision,text_hash) DO NOTHING",
-            [
-                (view, model_revision, text_hash, int(dimension), blob)
-                for text_hash, blob in unique_artifacts.items()
-            ],
-        )
-        hashes = list(unique_artifacts)
+        artifact_rows = [
+            (view, model_revision, text_hash, int(dimension), blob)
+            for text_hash, blob in unique_artifacts.items()
+        ]
+        # 5 params/row -> 500 rows = 2,500 params (well below SQLite's 32,766 limit).
+        # RETURNING avoids a second SELECT pass for every freshly inserted artifact.
+        chain = itertools.chain.from_iterable
+        cur = conn.cursor()
+        cur.row_factory = None
         artifact_ids: dict[str, int] = {}
-        for start in range(0, len(hashes), 500):
-            batch = hashes[start : start + 500]
-            rows = conn.execute(
-                "SELECT text_hash, id FROM ci_retrieval_embeddings "
-                "WHERE view=? AND model_revision=? AND text_hash IN ("
-                + ",".join("?" for _ in batch)
-                + ")",
-                (view, model_revision, *batch),
+        batch_sz = 500
+        full_end = (len(artifact_rows) // batch_sz) * batch_sz
+        if full_end:
+            sql_full = (
+                "INSERT INTO ci_retrieval_embeddings(view,model_revision,text_hash,dimension,embedding) VALUES "
+                + ",".join("(?,?,?,?,?)" for _ in range(batch_sz))
+                + " ON CONFLICT(view,model_revision,text_hash) DO NOTHING RETURNING text_hash, id"
             )
-            for text_hash, artifact_id in rows:
+            for start in range(0, full_end, batch_sz):
+                for text_hash, artifact_id in cur.execute(
+                    sql_full, tuple(chain(artifact_rows[start : start + batch_sz]))
+                ):
+                    artifact_ids[text_hash] = int(artifact_id)
+        if full_end < len(artifact_rows):
+            rem = artifact_rows[full_end:]
+            sql_rem = (
+                "INSERT INTO ci_retrieval_embeddings(view,model_revision,text_hash,dimension,embedding) VALUES "
+                + ",".join("(?,?,?,?,?)" for _ in range(len(rem)))
+                + " ON CONFLICT(view,model_revision,text_hash) DO NOTHING RETURNING text_hash, id"
+            )
+            for text_hash, artifact_id in cur.execute(sql_rem, tuple(chain(rem))):
                 artifact_ids[text_hash] = int(artifact_id)
-        conn.executemany(
-            "INSERT INTO ci_passage_vectors(passage_id,view,embedding_id) VALUES (?,?,?) "
-            "ON CONFLICT(passage_id,view) DO UPDATE SET embedding_id=excluded.embedding_id",
-            [(pid, view, artifact_ids[text_hash]) for pid, text_hash in zip(pids, prepared_hashes, strict=True)],
+        if len(artifact_ids) < len(unique_artifacts):
+            missing_hashes = [h for h in unique_artifacts if h not in artifact_ids]
+            for start in range(0, len(missing_hashes), 1000):
+                batch = missing_hashes[start : start + 1000]
+                rows = cur.execute(
+                    "SELECT text_hash, id FROM ci_retrieval_embeddings "
+                    "WHERE view=? AND model_revision=? AND text_hash IN ("
+                    + ",".join("?" for _ in batch)
+                    + ")",
+                    (view, model_revision, *batch),
+                )
+                for text_hash, artifact_id in rows:
+                    artifact_ids[text_hash] = int(artifact_id)
+        pv_rows = sorted(
+            (pid, view, artifact_ids[text_hash])
+            for pid, text_hash in zip(pids, prepared_hashes, strict=True)
         )
+        pv_full = (len(pv_rows) // batch_sz) * batch_sz
+        if pv_full:
+            sql_pv_full = (
+                "INSERT INTO ci_passage_vectors(passage_id,view,embedding_id) VALUES "
+                + ",".join("(?,?,?)" for _ in range(batch_sz))
+                + " ON CONFLICT(passage_id,view) DO UPDATE SET embedding_id=excluded.embedding_id"
+            )
+            for start in range(0, pv_full, batch_sz):
+                conn.execute(sql_pv_full, tuple(chain(pv_rows[start : start + batch_sz])))
+        if pv_full < len(pv_rows):
+            rem_pv = pv_rows[pv_full:]
+            sql_pv_rem = (
+                "INSERT INTO ci_passage_vectors(passage_id,view,embedding_id) VALUES "
+                + ",".join("(?,?,?)" for _ in range(len(rem_pv)))
+                + " ON CONFLICT(passage_id,view) DO UPDATE SET embedding_id=excluded.embedding_id"
+            )
+            conn.execute(sql_pv_rem, tuple(chain(rem_pv)))
     if pids:
         conn.execute("INSERT INTO meta(key,value) VALUES ('retrieval_generation','1') "
                      "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
@@ -171,11 +217,23 @@ def load_vectors(conn: sqlite3.Connection, view: str, model_revision: str) -> Ve
 
 def pending_texts(conn: sqlite3.Connection, view: str, revision: str,
                    texts: Mapping[int, str]) -> dict[int, str]:
-    current = {row[0]: (row[1], row[2]) for row in conn.execute(
+    cur = conn.cursor()
+    cur.row_factory = None
+    current = {row[0]: (row[1], row[2]) for row in cur.execute(
         "SELECT v.passage_id,e.model_revision,e.text_hash FROM ci_passage_vectors v "
         "JOIN ci_retrieval_embeddings e ON e.id=v.embedding_id WHERE v.view=?", (view,))}
-    return {pid: text for pid, text in texts.items() if current.get(pid) !=
-            (revision, hashlib.sha256(text.encode()).hexdigest())}
+    if not current:
+        return dict(texts)
+    hash_cache: dict[str, str] = {}
+    out: dict[int, str] = {}
+    for pid, text in texts.items():
+        digest = hash_cache.get(text)
+        if digest is None:
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            hash_cache[text] = digest
+        if current.get(pid) != (revision, digest):
+            out[pid] = text
+    return out
 
 
 def cached_embeddings(conn: sqlite3.Connection, view: str, revision: str,

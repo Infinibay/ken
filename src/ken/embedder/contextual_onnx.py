@@ -28,8 +28,8 @@ _GPU_PROVIDERS = (
 )
 _GPU_MAX_BATCH_SIZE = 32
 _GPU_MAX_BATCH_TOKENS = 8192
-_GPU_CACHE_VERSION = 2
-_FUSED_CPU_CACHE_VERSION = 1
+_GPU_CACHE_VERSION = 3
+_FUSED_CPU_CACHE_VERSION = 2
 
 
 def _physical_cpu_count() -> int:
@@ -365,6 +365,7 @@ def fuse_nomic_bert_graph(source: Path, destination: Path, *, batched: bool = Fa
         numpy_helper.from_array(cos_cache, "ken_rope/cos_cache"),
         numpy_helper.from_array(sin_cache, "ken_rope/sin_cache"),
         numpy_helper.from_array(np.array([768, 768, 768], dtype=np.int64), "ken_rope/qkv_splits"),
+        numpy_helper.from_array(np.array([768, 768], dtype=np.int64), "ken_rope/kv_splits"),
         numpy_helper.from_array(np.array(0, dtype=np.int64), "ken_rope/zero"),
         numpy_helper.from_array(np.array(1, dtype=np.int64), "ken_rope/one"),
         numpy_helper.from_array(np.array([0], dtype=np.int64), "ken_rope/axis0"),
@@ -373,6 +374,103 @@ def fuse_nomic_bert_graph(source: Path, destination: Path, *, batched: bool = Fa
         numpy_helper.from_array(np.array([0], dtype=np.int64), "ken_rope/slice_s0"),
         numpy_helper.from_array(np.array([1], dtype=np.int64), "ken_rope/slice_e1"),
     ])
+
+    last_layer = num_layers - 1
+    # On CPU INT8 (not batched), split Layer-11 Wqkv into token-0-only Wq and all-token Wkv.
+    # Verified bit-exact in docs/proofs/EmbedReductions.lean (`matmul_row0_slice_commutes`
+    # and `rope_pos_zero_identity`: position-0 RoPE is the identity, cos(0)=1, sin(0)=0).
+    l11_pfx = f"/0/auto_model/encoder/layers.{last_layer}/attn"
+    l11_wqkv_split_names: set[str] = set()
+    l11_wqkv_nodes: list[Any] = []
+    if not batched:
+        l11_mmi = nodes_by_name.get(f"{l11_pfx}/Wqkv/MatMul_quant")
+        l11_sm = nodes_by_name.get(f"{l11_pfx}/Wqkv/MatMul_quant_scales_mul")
+        l11_cast = nodes_by_name.get(f"{l11_pfx}/Wqkv/MatMul_output_0_output_quantized_cast")
+        l11_om = nodes_by_name.get(f"{l11_pfx}/Wqkv/MatMul_quant_output_scale_mul")
+        if (
+            l11_mmi is not None
+            and l11_sm is not None
+            and l11_cast is not None
+            and l11_om is not None
+            and l11_mmi.input[1] in inits
+            and l11_mmi.input[3] in inits
+            and l11_sm.input[1] in inits
+        ):
+            w_qkv = inits[l11_mmi.input[1]]
+            zp_qkv = inits[l11_mmi.input[3]]
+            sc_qkv = inits[l11_sm.input[1]]
+            if w_qkv.ndim == 2 and w_qkv.shape[1] == 2304:
+                model.graph.initializer.extend([
+                    numpy_helper.from_array(np.ascontiguousarray(w_qkv[:, :768]), "ken_rope/l11_wq"),
+                    numpy_helper.from_array(np.ascontiguousarray(w_qkv[:, 768:]), "ken_rope/l11_wkv"),
+                    numpy_helper.from_array(
+                        zp_qkv if zp_qkv.ndim == 0 else np.ascontiguousarray(zp_qkv[:768]),
+                        "ken_rope/l11_zpq",
+                    ),
+                    numpy_helper.from_array(
+                        zp_qkv if zp_qkv.ndim == 0 else np.ascontiguousarray(zp_qkv[768:]),
+                        "ken_rope/l11_zpkv",
+                    ),
+                    numpy_helper.from_array(
+                        sc_qkv if sc_qkv.ndim == 0 else np.ascontiguousarray(sc_qkv[:768]),
+                        "ken_rope/l11_scq",
+                    ),
+                    numpy_helper.from_array(
+                        sc_qkv if sc_qkv.ndim == 0 else np.ascontiguousarray(sc_qkv[768:]),
+                        "ken_rope/l11_sckv",
+                    ),
+                ])
+                x_q_in, x_zp_in, x_sc_in = l11_mmi.input[0], l11_mmi.input[2], l11_sm.input[0]
+                l11_wqkv_split_names = {l11_mmi.name, l11_sm.name, l11_cast.name, l11_om.name}
+                l11_wqkv_nodes = [
+                    helper.make_node(
+                        "Slice",
+                        [x_q_in, "ken_rope/slice_s0", "ken_rope/slice_e1", "ken_rope/axis1"],
+                        ["ken_rope/l11_xq_cls"],
+                        name="ken_rope/l11_xq_slice",
+                    ),
+                    helper.make_node(
+                        "Mul", [x_sc_in, "ken_rope/l11_scq"], ["ken_rope/l11_q_s"], name="ken_rope/l11_q_smul"
+                    ),
+                    helper.make_node(
+                        "MatMulInteger",
+                        ["ken_rope/l11_xq_cls", "ken_rope/l11_wq", x_zp_in, "ken_rope/l11_zpq"],
+                        ["ken_rope/l11_q_i32"],
+                        name="ken_rope/l11_q_mmi",
+                    ),
+                    helper.make_node(
+                        "Cast", ["ken_rope/l11_q_i32"], ["ken_rope/l11_q_f"], name="ken_rope/l11_q_cast",
+                        to=TensorProto.FLOAT,
+                    ),
+                    helper.make_node(
+                        "Mul", ["ken_rope/l11_q_f", "ken_rope/l11_q_s"], [f"{l11_pfx}/ken_q_cls"],
+                        name="ken_rope/l11_q_omul",
+                    ),
+                    helper.make_node(
+                        "Mul", [x_sc_in, "ken_rope/l11_sckv"], ["ken_rope/l11_kv_s"], name="ken_rope/l11_kv_smul"
+                    ),
+                    helper.make_node(
+                        "MatMulInteger",
+                        [x_q_in, "ken_rope/l11_wkv", x_zp_in, "ken_rope/l11_zpkv"],
+                        ["ken_rope/l11_kv_i32"],
+                        name="ken_rope/l11_kv_mmi",
+                    ),
+                    helper.make_node(
+                        "Cast", ["ken_rope/l11_kv_i32"], ["ken_rope/l11_kv_f"], name="ken_rope/l11_kv_cast",
+                        to=TensorProto.FLOAT,
+                    ),
+                    helper.make_node(
+                        "Mul", ["ken_rope/l11_kv_f", "ken_rope/l11_kv_s"], ["ken_rope/l11_kv_out"],
+                        name="ken_rope/l11_kv_omul",
+                    ),
+                    helper.make_node(
+                        "Split",
+                        ["ken_rope/l11_kv_out", "ken_rope/kv_splits"],
+                        [f"{l11_pfx}/ken_k", f"{l11_pfx}/ken_v"],
+                        name="ken_rope/l11_kv_split",
+                        axis=-1,
+                    ),
+                ]
 
     new_nodes: list[Any] = [
         helper.make_node("Shape", ["input_ids"], ["ken_rope/in_shape"], name="ken_rope/Shape"),
@@ -391,23 +489,80 @@ def fuse_nomic_bert_graph(source: Path, destination: Path, *, batched: bool = Fa
         )
     inserted: set[int] = set()
     scale = float(1.0 / scale_div0)
-    last_layer = num_layers - 1
     for n in model.graph.node:
+        if n.name in l11_wqkv_split_names:
+            continue
         if any(n.name.startswith(p) for p in attn_prefixes) and not any(n.name.startswith(k) for k in keep_prefixes):
             for i in range(num_layers):
                 if n.name == f"/0/auto_model/encoder/layers.{i}/attn/Reshape_1" and i not in inserted:
                     inserted.add(i)
                     pfx = f"/0/auto_model/encoder/layers.{i}/attn"
-                    q_for_mha = f"{pfx}/ken_q_rot"
-                    extra: list[Any] = []
+                    if i == last_layer and l11_wqkv_nodes:
+                        new_nodes.extend([
+                            *l11_wqkv_nodes,
+                            helper.make_node(
+                                "RotaryEmbedding",
+                                [f"{pfx}/ken_k", "ken_rope/pos_ids", "ken_rope/cos_cache", "ken_rope/sin_cache"],
+                                [f"{pfx}/ken_k_rot"],
+                                name=f"{pfx}/ken_rope_k",
+                                domain="com.microsoft",
+                                interleaved=0,
+                                num_heads=12,
+                                rotary_embedding_dim=64,
+                            ),
+                            helper.make_node(
+                                "MultiHeadAttention",
+                                [f"{pfx}/ken_q_cls", f"{pfx}/ken_k_rot", f"{pfx}/ken_v"],
+                                [f"{pfx}/Reshape_1_output_0"],
+                                name=f"{pfx}/ken_mha",
+                                domain="com.microsoft",
+                                num_heads=12,
+                                scale=scale,
+                            ),
+                        ])
+                        continue
                     if i == last_layer:
-                        extra.append(helper.make_node(
-                            "Slice",
-                            [f"{pfx}/ken_q_rot", "ken_rope/slice_s0", "ken_rope/slice_e1", "ken_rope/axis1"],
-                            [f"{pfx}/ken_q_cls"],
-                            name=f"{pfx}/ken_q_cls_slice",
-                        ))
-                        q_for_mha = f"{pfx}/ken_q_cls"
+                        # Batched/GPU path: slice Q to token 0 directly and skip RoPE(Q) since
+                        # position-0 RoPE is the exact identity (cos(0)=1, sin(0)=0).
+                        new_nodes.extend([
+                            helper.make_node(
+                                "Split",
+                                [f"{pfx}/Wqkv/MatMul_output_0", "ken_rope/qkv_splits"],
+                                [f"{pfx}/ken_q", f"{pfx}/ken_k", f"{pfx}/ken_v"],
+                                name=f"{pfx}/ken_split",
+                                axis=-1,
+                            ),
+                            helper.make_node(
+                                "Slice",
+                                [f"{pfx}/ken_q", "ken_rope/slice_s0", "ken_rope/slice_e1", "ken_rope/axis1"],
+                                [f"{pfx}/ken_q_cls"],
+                                name=f"{pfx}/ken_q_cls_slice",
+                            ),
+                            helper.make_node(
+                                "RotaryEmbedding",
+                                [f"{pfx}/ken_k", "ken_rope/pos_ids", "ken_rope/cos_cache", "ken_rope/sin_cache"],
+                                [f"{pfx}/ken_k_rot"],
+                                name=f"{pfx}/ken_rope_k",
+                                domain="com.microsoft",
+                                interleaved=0,
+                                num_heads=12,
+                                rotary_embedding_dim=64,
+                            ),
+                            helper.make_node(
+                                "MultiHeadAttention",
+                                (
+                                    [f"{pfx}/ken_q_cls", f"{pfx}/ken_k_rot", f"{pfx}/ken_v", "", "ken_rope/mask_i32"]
+                                    if batched
+                                    else [f"{pfx}/ken_q_cls", f"{pfx}/ken_k_rot", f"{pfx}/ken_v"]
+                                ),
+                                [f"{pfx}/Reshape_1_output_0"],
+                                name=f"{pfx}/ken_mha",
+                                domain="com.microsoft",
+                                num_heads=12,
+                                scale=scale,
+                            ),
+                        ])
+                        continue
                     new_nodes.extend([
                         helper.make_node(
                             "Split",
@@ -436,13 +591,12 @@ def fuse_nomic_bert_graph(source: Path, destination: Path, *, batched: bool = Fa
                             num_heads=12,
                             rotary_embedding_dim=64,
                         ),
-                        *extra,
                         helper.make_node(
                             "MultiHeadAttention",
                             (
-                                [q_for_mha, f"{pfx}/ken_k_rot", f"{pfx}/ken_v", "", "ken_rope/mask_i32"]
+                                [f"{pfx}/ken_q_rot", f"{pfx}/ken_k_rot", f"{pfx}/ken_v", "", "ken_rope/mask_i32"]
                                 if batched
-                                else [q_for_mha, f"{pfx}/ken_k_rot", f"{pfx}/ken_v"]
+                                else [f"{pfx}/ken_q_rot", f"{pfx}/ken_k_rot", f"{pfx}/ken_v"]
                             ),
                             [f"{pfx}/Reshape_1_output_0"],
                             name=f"{pfx}/ken_mha",
@@ -574,6 +728,28 @@ class ContextEncoder:
         self._tokenizer: Any = None
         self._pad_id: int = 0
         self._lock = threading.Lock()
+        self._cpu_pool: ThreadPoolExecutor | None = None
+        self._cpu_pool_workers: int = 0
+
+    def _get_cpu_pool(self, workers: int) -> ThreadPoolExecutor:
+        if self._cpu_pool is not None and self._cpu_pool_workers == workers:
+            return self._cpu_pool
+        with self._lock:
+            if self._cpu_pool is not None and self._cpu_pool_workers == workers:
+                return self._cpu_pool
+            if self._cpu_pool is not None:
+                self._cpu_pool.shutdown(wait=False)
+            self._cpu_pool = ThreadPoolExecutor(max_workers=workers)
+            self._cpu_pool_workers = workers
+            return self._cpu_pool
+
+    def __del__(self) -> None:
+        pool = getattr(self, "_cpu_pool", None)
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False)
+            except Exception:
+                pass
 
     @property
     def uses_gpu(self) -> bool:
@@ -586,6 +762,7 @@ class ContextEncoder:
         # Disable intra-op busy spinning so concurrent batch-1 passage
         # encodings share physical cores without stealing cycles.
         options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+        options.add_session_config_entry('session.set_denormal_as_zero', '1')
         load_path = model_path
         if cache_tag:
             cache_root = Path(os.environ.get("KEN_CACHE_DIR", str(Path.home() / ".cache" / "ken"))).expanduser()
@@ -772,7 +949,8 @@ class ContextEncoder:
         if len(texts) == 1:
             return [self._encode(texts[0])]
         self._load()
-        encodings = self._tokenizer.encode_batch(texts)
+        encode_fast = getattr(self._tokenizer, "encode_batch_fast", None)
+        encodings = encode_fast(texts) if encode_fast is not None else self._tokenizer.encode_batch(texts)
         unique_tokens: list[tuple[list[int], list[int]]] = []
         seen: dict[tuple[tuple[int, ...], tuple[int, ...]], int] = {}
         slots: list[int] = []
@@ -846,10 +1024,10 @@ class ContextEncoder:
                         ids, mask = unique_tokens[idx]
                         unique_vectors[idx] = self._run_tokens(ids, mask)
 
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = [pool.submit(run_worker) for _ in range(workers)]
-                    for future in futures:
-                        future.result()
+                pool = self._get_cpu_pool(workers)
+                futures = [pool.submit(run_worker) for _ in range(workers)]
+                for future in futures:
+                    future.result()
 
         out: list[np.ndarray] = []
         used: set[int] = set()
